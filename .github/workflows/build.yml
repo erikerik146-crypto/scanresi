@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+defaults:
+  run:
+    working-directory: ScanResi
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -49,11 +53,11 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: ScanResi-apk
-          path: ScanResi.apk
+          path: ScanResi/ScanResi.apk
 
       - name: Buat GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: ScanResi.apk
+          files: ScanResi/ScanResi.apk
           generate_release_notes: true
