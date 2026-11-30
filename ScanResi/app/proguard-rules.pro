@@ -19,3 +19,12 @@
 # ZXing Barcode Reader
 -keep class com.google.zxing.** { *; }
 -dontwarn com.google.zxing.**
+
+# Abaikan referensi anotasi compile-only dari library pihak ketiga saat R8 berjalan
+-dontwarn javax.annotation.**
+-dontwarn org.checkerframework.**
+-dontwarn com.google.errorprone.**
+-dontwarn com.google.j2objc.**
+-dontwarn org.codehaus.mojo.**
+-dontwarn kotlin.jvm.**
+-dontwarn kotlinx.coroutines.**
