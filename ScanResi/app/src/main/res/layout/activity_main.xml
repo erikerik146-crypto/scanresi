@@ -64,12 +64,14 @@
                 android:paddingEnd="14dp">
 
                 <ImageView
+                    android:id="@+id/ivUpdateIcon"
                     android:layout_width="16dp"
                     android:layout_height="16dp"
                     android:contentDescription="Ikon update"
                     android:src="@drawable/ic_update" />
 
                 <TextView
+                    android:id="@+id/tvUpdateLabel"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
