@@ -12,8 +12,13 @@ android {
         minSdk = 24
         targetSdk = 34
         // Naikkan KEDUANYA tiap rilis. versionName harus sama dengan tag GitHub (tanpa huruf v).
-        versionCode = 11
-        versionName = "1.9.1"
+        versionCode = 12
+        versionName = "1.9.2"
+
+        // Hanya prosesor HP modern, supaya APK jauh lebih kecil (update lebih cepat diunduh)
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     // Kunci tanda tangan tetap, diisi lewat variabel lingkungan (GitHub Actions secrets).
@@ -31,6 +36,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Build dari Android Studio memakai ID paket berbeda, jadi terpasang berdampingan
+            // dengan versi GitHub dan tidak pernah bentrok tanda tangan.
+            applicationIdSuffix = ".debug"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = if (releaseKeystore != null) {

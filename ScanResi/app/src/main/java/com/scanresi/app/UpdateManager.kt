@@ -1,6 +1,7 @@
 package com.scanresi.app
 
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -215,7 +216,7 @@ class UpdateManager(private val act: AppCompatActivity) {
                 if (total > 0 && done != total) throw Exception("unduhan tidak lengkap")
                 main.post {
                     dlg.dismiss()
-                    install(file)
+                    checkAndInstall(file)
                 }
             } catch (e: Exception) {
                 file.delete()
@@ -225,6 +226,66 @@ class UpdateManager(private val act: AppCompatActivity) {
                 }
             }
         }.start()
+    }
+
+    /** Bandingkan tanda tangan APK baru dengan aplikasi terpasang. null = tidak bisa dipastikan. */
+    @Suppress("DEPRECATION")
+    private fun sameSignature(file: File): Boolean? {
+        return try {
+            val pm = act.packageManager
+            if (Build.VERSION.SDK_INT >= 28) {
+                val flag = PackageManager.GET_SIGNING_CERTIFICATES
+                val installed = pm.getPackageInfo(act.packageName, flag).signingInfo ?: return null
+                val archive = pm.getPackageArchiveInfo(file.path, flag)?.signingInfo ?: return null
+                val a = installed.apkContentsSigners.map { it.toCharsString() }.toSet()
+                val b = archive.apkContentsSigners.map { it.toCharsString() }.toSet()
+                a == b
+            } else {
+                val flag = PackageManager.GET_SIGNATURES
+                val a = pm.getPackageInfo(act.packageName, flag).signatures
+                    .map { it.toCharsString() }.toSet()
+                val b = pm.getPackageArchiveInfo(file.path, flag)?.signatures
+                    ?.map { it.toCharsString() }?.toSet() ?: return null
+                a == b
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun checkAndInstall(file: File) {
+        if (sameSignature(file) == false) {
+            showSignatureMismatch()
+            return
+        }
+        install(file)
+    }
+
+    /** Aplikasi terpasang ditandatangani kunci lain: jelaskan dan bantu langkah satu kali ini. */
+    private fun showSignatureMismatch() {
+        if (act.isFinishing || act.isDestroyed) return
+        AlertDialog.Builder(act)
+            .setTitle("Perlu dipasang ulang (sekali saja)")
+            .setMessage(
+                "Aplikasi yang terpasang ditandatangani dengan kunci berbeda, jadi Android tidak " +
+                    "mengizinkan menimpanya.\n\n" +
+                    "1. Salin dulu daftar K dan resi Anda (ikon salin).\n" +
+                    "2. Tekan \"Copot aplikasi\", lalu konfirmasi.\n" +
+                    "3. Buka halaman unduh, unduh ScanResi.apk, dan pasang.\n\n" +
+                    "Setelah itu, update berikutnya bisa langsung menimpa tanpa mencopot."
+            )
+            .setPositiveButton("Buka halaman unduh") { _, _ ->
+                act.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/$REPO/releases/latest"))
+                )
+            }
+            .setNeutralButton("Copot aplikasi") { _, _ ->
+                act.startActivity(
+                    Intent(Intent.ACTION_DELETE, Uri.parse("package:${act.packageName}"))
+                )
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun install(file: File) {
