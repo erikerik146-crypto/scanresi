@@ -1,21 +1,28 @@
 package com.scanresi.app
 
 import android.Manifest
+import android.animation.LayoutTransition
+import android.animation.ObjectAnimator
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -23,10 +30,20 @@ import android.os.VibratorManager
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Size
+import android.util.TypedValue
+import android.view.DragEvent
+import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.ImageButton
+import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
@@ -45,6 +62,7 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
+import com.google.android.material.chip.ChipGroup
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
@@ -61,6 +79,7 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.multi.GenericMultipleBarcodeReader
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -100,13 +119,33 @@ class MainActivity : AppCompatActivity() {
 
         // K dan resi dipasangkan bila keduanya terbaca dalam rentang waktu ini (ms)
         private const val PAIR_WINDOW_MS = 4000L
+
+        // Durasi tampil tombol Urungkan (Undo) sementara setelah hapus via drag-and-drop (ms)
+        private const val UNDO_TIMEOUT_MS = 5000L
     }
 
-    /** Satu frame kamera yang sudah dipotong sesuai tampilan layar dan kotak scanner. */
+    private enum class DragType {
+        KODE_K,
+        PAIR_LINE
+    }
+
+    private class DragItem(
+        val type: DragType,
+        val value: String,
+        val sourceView: View
+    )
+
+    private class UndoSnapshot(
+        val label: String,
+        val kodeText: String,
+        val resiText: String,
+        val restoredTokens: List<String>
+    )
+
     private class Frame(
-        val vis: Bitmap,      // seluruh area yang terlihat di layar (untuk OCR)
-        val crop: Bitmap,     // isi kotak scanner (untuk barcode)
-        val boxVis: Rect,     // kotak scanner dalam koordinat vis
+        val vis: Bitmap,
+        val crop: Bitmap,
+        val boxVis: Rect,
         val width: Int,
         val height: Int,
         val scaleToScreen: Float,
@@ -124,13 +163,40 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvStatus: TextView
     private lateinit var tvKCount: TextView
     private lateinit var tvVersion: TextView
+    private lateinit var tvDragHint: TextView
+    private lateinit var btnToggleEdit: TextView
+    private lateinit var trashDropZone: FrameLayout
+    private lateinit var trashBg: View
+    private lateinit var btnClear: ImageButton
+
+    private lateinit var undoBanner: LinearLayout
+    private lateinit var tvUndoMsg: TextView
+    private lateinit var btnUndo: TextView
+    private lateinit var undoProgress: View
+    private val undoHandler = Handler(Looper.getMainLooper())
+    private var lastUndoSnapshot: UndoSnapshot? = null
+    private var undoProgressAnimator: ObjectAnimator? = null
+    private val hideUndoRunnable = Runnable { hideUndoBanner(immediate = false) }
+
+    private lateinit var scrollKodeChips: ScrollView
+    private lateinit var chipGroupKode: ChipGroup
+    private lateinit var tvEmptyKode: TextView
+    private lateinit var etKode: EditText
+
+    private lateinit var scrollResiRows: ScrollView
+    private lateinit var listResiRows: LinearLayout
+    private lateinit var tvEmptyResi: TextView
+    private lateinit var etResi: EditText
     private lateinit var etOrphan: EditText
+
     private lateinit var tabResi: TextView
     private lateinit var tabOrphan: TextView
     private var currentTab = 0          // 0 = K & Resi, 1 = K tanpa resi
+    private var rawTextMode = false     // false = mode kartu/chip drag & drop, true = mode EditText manual
     private var showDebug = false       // ketuk teks status untuk menampilkan detail pembacaan
-    private lateinit var etKode: EditText
-    private lateinit var etResi: EditText
+    private var isSyncingUi = false
+    private var isOverTrash = false
+
     private lateinit var btnTorch: ImageButton
     private lateinit var zoomViews: List<Pair<TextView, Float>>
 
@@ -150,18 +216,15 @@ class MainActivity : AppCompatActivity() {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
     }
 
-    // Pembaca barcode cadangan, hanya dipakai dari thread analyzer
     private val zxing = GenericMultipleBarcodeReader(MultiFormatReader())
     private val zxingHints: Map<DecodeHintType, Any> = mapOf(
         DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.CODE_128, BarcodeFormat.CODE_39),
         DecodeHintType.TRY_HARDER to true
     )
 
-    // Sedang memproses satu frame? Frame baru dilewati sampai selesai.
     @Volatile
     private var busy = false
 
-    // State di bawah ini hanya disentuh dari main thread
     private val kVotes = HashMap<String, Int>()
     private val rVotes = HashMap<String, Int>()
     private var lastCommitAt = 0L
@@ -170,14 +233,12 @@ class MainActivity : AppCompatActivity() {
     private var lastCommitMatched = false
     private var defaultStatusColor = Color.BLACK
 
-    // Kapan sebuah nilai terakhir dimasukkan (untuk membedakan "baru discan" dari "discan ulang")
     private val addedAt = HashMap<String, Long>()
     private var lastWarnAt = 0L
 
     private val prefs by lazy { getSharedPreferences("scanresi", Context.MODE_PRIVATE) }
     private val updater by lazy { UpdateManager(this) }
 
-    // Nilai yang sudah terbaca tapi belum dipasangkan
     private var pendingK: String? = null
     private var pendingKAt = 0L
     private var pendingResi: String? = null
@@ -191,7 +252,6 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
-        // Tampilan aplikasi selalu terang, tidak mengikuti tema gelap Android
         AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -202,14 +262,37 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
         tvKCount = findViewById(R.id.tvKCount)
         tvVersion = findViewById(R.id.tvVersion)
+        tvDragHint = findViewById(R.id.tvDragHint)
+        btnToggleEdit = findViewById(R.id.btnToggleEdit)
+        trashDropZone = findViewById(R.id.trashDropZone)
+        trashBg = findViewById(R.id.trashBg)
+        btnClear = findViewById(R.id.btnClear)
+
+        undoBanner = findViewById(R.id.undoBanner)
+        tvUndoMsg = findViewById(R.id.tvUndoMsg)
+        btnUndo = findViewById(R.id.btnUndo)
+        undoProgress = findViewById(R.id.undoProgress)
+
+        scrollKodeChips = findViewById(R.id.scrollKodeChips)
+        chipGroupKode = findViewById(R.id.chipGroupKode)
+        tvEmptyKode = findViewById(R.id.tvEmptyKode)
         etKode = findViewById(R.id.etKode)
+
+        scrollResiRows = findViewById(R.id.scrollResiRows)
+        listResiRows = findViewById(R.id.listResiRows)
+        tvEmptyResi = findViewById(R.id.tvEmptyResi)
         etResi = findViewById(R.id.etResi)
         etOrphan = findViewById(R.id.etOrphan)
+
         tabResi = findViewById(R.id.tabResi)
         tabOrphan = findViewById(R.id.tabOrphan)
         btnTorch = findViewById(R.id.btnTorch)
 
-        etOrphan.keyListener = null   // daftar ini hanya untuk dibaca / disalin
+        chipGroupKode.layoutTransition = LayoutTransition()
+        setupTrashDropZone()
+        setupUndoBanner()
+
+        etOrphan.keyListener = null
         tvVersion.text = try {
             "v" + packageManager.getPackageInfo(packageName, 0).versionName
         } catch (e: Exception) {
@@ -223,15 +306,19 @@ class MainActivity : AppCompatActivity() {
             currentTab = 1
             updateCount()
         }
+        btnToggleEdit.setOnClickListener {
+            rawTextMode = !rawTextMode
+            updateModeUi()
+        }
         tvStatus.setOnClickListener { showDebug = !showDebug }
 
-        // Pulihkan hasil scan terakhir, lalu simpan otomatis tiap isi textbox berubah
         defaultStatusColor = tvStatus.currentTextColor
         restoreSaved()
         val saver = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) {
+                if (isSyncingUi) return
                 saveNow()
                 updateCount()
             }
@@ -239,7 +326,6 @@ class MainActivity : AppCompatActivity() {
         etKode.addTextChangedListener(saver)
         etResi.addTextChangedListener(saver)
 
-        // Cek update otomatis (diam kalau tidak ada); tombol Update = cek manual
         findViewById<View>(R.id.btnUpdate).setOnClickListener { updater.check(manual = true) }
         updater.check(manual = false)
 
@@ -250,11 +336,12 @@ class MainActivity : AppCompatActivity() {
             null
         }
 
+        // Salin clipboard tetap menggunakan format asli (Kode K dipisah koma, K & Resi dipisah baris baru)
         findViewById<ImageButton>(R.id.btnCopyK).setOnClickListener { copy("Kode K", etKode) }
         findViewById<ImageButton>(R.id.btnCopyResi).setOnClickListener {
             if (currentTab == 0) copy("Kode K dan Resi", etResi) else copy("K tanpa resi", etOrphan)
         }
-        findViewById<ImageButton>(R.id.btnClear).setOnClickListener { confirmClear() }
+        btnClear.setOnClickListener { confirmClear() }
         btnTorch.setOnClickListener { toggleTorch() }
 
         zoomViews = listOf(
@@ -266,8 +353,8 @@ class MainActivity : AppCompatActivity() {
             view.setOnClickListener { setZoom(ratio) }
         }
         refreshZoomUi(1f)
+        updateModeUi()
 
-        // Ketuk layar kamera untuk fokus ulang
         previewView.setOnTouchListener { v, e ->
             if (e.action == MotionEvent.ACTION_UP) {
                 camera?.let {
@@ -289,6 +376,531 @@ class MainActivity : AppCompatActivity() {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
+
+    // ---------------------------------------------------------------- Banner Urungkan (Undo)
+
+    private fun setupUndoBanner() {
+        undoBanner.background = GradientDrawable().apply {
+            cornerRadius = dp(12f)
+            setColor(Color.parseColor("#1E293B"))
+            setStroke(dpInt(1f), Color.parseColor("#334155"))
+        }
+        btnUndo.setOnClickListener { performUndo() }
+    }
+
+    private fun showUndoBanner(message: String, snapshot: UndoSnapshot) {
+        lastUndoSnapshot = snapshot
+        undoHandler.removeCallbacks(hideUndoRunnable)
+        undoProgressAnimator?.cancel()
+
+        tvUndoMsg.text = message
+        undoBanner.animate().cancel()
+
+        if (undoBanner.visibility != View.VISIBLE) {
+            undoBanner.alpha = 0f
+            undoBanner.translationY = dp(24f)
+            undoBanner.visibility = View.VISIBLE
+            undoBanner.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(220L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            undoBanner.alpha = 1f
+            undoBanner.translationY = 0f
+        }
+
+        undoBanner.post {
+            undoProgress.pivotX = 0f
+            undoProgress.scaleX = 1f
+            undoProgressAnimator = ObjectAnimator.ofFloat(undoProgress, "scaleX", 1f, 0f).apply {
+                duration = UNDO_TIMEOUT_MS
+                interpolator = LinearInterpolator()
+                start()
+            }
+        }
+
+        undoHandler.postDelayed(hideUndoRunnable, UNDO_TIMEOUT_MS)
+    }
+
+    private fun hideUndoBanner(immediate: Boolean) {
+        undoHandler.removeCallbacks(hideUndoRunnable)
+        undoProgressAnimator?.cancel()
+        lastUndoSnapshot = null
+
+        if (undoBanner.visibility != View.VISIBLE) return
+        if (immediate) {
+            undoBanner.visibility = View.GONE
+            return
+        }
+        undoBanner.animate()
+            .alpha(0f)
+            .translationY(dp(20f))
+            .setDuration(180L)
+            .withEndAction {
+                undoBanner.visibility = View.GONE
+            }
+            .start()
+    }
+
+    private fun performUndo() {
+        val snapshot = lastUndoSnapshot ?: return
+        val now = SystemClock.elapsedRealtime()
+
+        isSyncingUi = true
+        etKode.setText(snapshot.kodeText)
+        etResi.setText(snapshot.resiText)
+        isSyncingUi = false
+
+        for (token in snapshot.restoredTokens) {
+            if (token.isNotEmpty()) {
+                addedAt[token] = now
+            }
+        }
+
+        saveNow()
+        updateCount()
+        vibrate(35L)
+        try {
+            tone?.startTone(ToneGenerator.TONE_PROP_ACK, 110)
+        } catch (_: Exception) {
+        }
+        flash("↩ Dikembalikan: ${snapshot.label}", warn = false, matched = true)
+        hideUndoBanner(immediate = false)
+    }
+
+    // ---------------------------------------------------------------- Drag & Drop ke Sampah
+
+    private fun setupTrashDropZone() {
+        val idleBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#FEE2E2"))
+            setStroke(dpInt(1.5f), Color.parseColor("#FCA5A5"))
+        }
+        trashBg.background = idleBg
+
+        val dragListener = View.OnDragListener { _, event ->
+            val item = event.localState as? DragItem
+            when (event.action) {
+                DragEvent.ACTION_DRAG_STARTED -> {
+                    isOverTrash = false
+                    tvDragHint.text = "Geser ke sampah →"
+                    tvDragHint.setTextColor(Color.parseColor("#DC2626"))
+                    (trashBg.background as? GradientDrawable)?.apply {
+                        setColor(Color.parseColor("#FEE2E2"))
+                        setStroke(dpInt(1.5f), Color.parseColor("#FCA5A5"))
+                    }
+                    trashBg.animate().alpha(1f).scaleX(1.12f).scaleY(1.12f).setDuration(160).start()
+                    btnClear.setColorFilter(Color.parseColor("#DC2626"))
+                    btnClear.animate().scaleX(1.12f).scaleY(1.12f).setDuration(160).start()
+                    true
+                }
+
+                DragEvent.ACTION_DRAG_ENTERED -> {
+                    isOverTrash = true
+                    tvDragHint.text = "Lepas untuk hapus!"
+                    vibrate(25L)
+                    (trashBg.background as? GradientDrawable)?.apply {
+                        setColor(Color.parseColor("#DC2626"))
+                        setStroke(dpInt(2f), Color.parseColor("#991B1B"))
+                    }
+                    btnClear.setColorFilter(Color.WHITE)
+                    trashBg.animate()
+                        .scaleX(1.38f).scaleY(1.38f)
+                        .setInterpolator(OvershootInterpolator(2.2f))
+                        .setDuration(160)
+                        .start()
+                    btnClear.animate()
+                        .scaleX(1.32f).scaleY(1.32f)
+                        .setInterpolator(OvershootInterpolator(2.2f))
+                        .setDuration(160)
+                        .start()
+                    ObjectAnimator.ofFloat(btnClear, "rotation", 0f, -14f, 14f, -8f, 8f, 0f)
+                        .setDuration(300)
+                        .start()
+                    true
+                }
+
+                DragEvent.ACTION_DRAG_EXITED -> {
+                    isOverTrash = false
+                    tvDragHint.text = "Geser ke sampah →"
+                    (trashBg.background as? GradientDrawable)?.apply {
+                        setColor(Color.parseColor("#FEE2E2"))
+                        setStroke(dpInt(1.5f), Color.parseColor("#FCA5A5"))
+                    }
+                    btnClear.setColorFilter(Color.parseColor("#DC2626"))
+                    trashBg.animate().scaleX(1.12f).scaleY(1.12f).setDuration(140).start()
+                    btnClear.animate().scaleX(1.12f).scaleY(1.12f).setDuration(140).start()
+                    true
+                }
+
+                DragEvent.ACTION_DROP -> {
+                    if (item != null) {
+                        vibrate(65L)
+                        try {
+                            tone?.startTone(ToneGenerator.TONE_PROP_PROMPT, 90)
+                        } catch (_: Exception) {
+                        }
+                        // Animasi "menelan" item saat dilepas ke tong sampah
+                        trashBg.animate().scaleX(1.5f).scaleY(1.5f).setDuration(110).withEndAction {
+                            trashBg.animate().alpha(0f).scaleX(0.8f).scaleY(0.8f).setDuration(160).start()
+                        }.start()
+                        btnClear.animate().scaleX(0.78f).scaleY(0.78f).setDuration(100).withEndAction {
+                            btnClear.animate().scaleX(1.0f).scaleY(1.0f).setDuration(150).start()
+                        }.start()
+
+                        deleteSingleItem(item)
+                        true
+                    } else {
+                        false
+                    }
+                }
+
+                DragEvent.ACTION_DRAG_ENDED -> {
+                    isOverTrash = false
+                    tvDragHint.text = "Tahan item → sampah"
+                    tvDragHint.setTextColor(ContextCompat.getColor(this, R.color.text_sub))
+                    btnClear.setColorFilter(Color.parseColor("#DC2626"))
+                    btnClear.rotation = 0f
+                    if (!event.result) {
+                        trashBg.animate().alpha(0f).scaleX(0.8f).scaleY(0.8f).setDuration(160).start()
+                        btnClear.animate().scaleX(1.0f).scaleY(1.0f).setDuration(160).start()
+                        item?.sourceView?.animate()
+                            ?.alpha(1f)
+                            ?.scaleX(1f)
+                            ?.scaleY(1f)
+                            ?.setDuration(180)
+                            ?.start()
+                    }
+                    true
+                }
+
+                else -> true
+            }
+        }
+
+        trashDropZone.setOnDragListener(dragListener)
+        btnClear.setOnDragListener(dragListener)
+    }
+
+    private fun deleteSingleItem(item: DragItem) {
+        val prevKodeText = etKode.text.toString()
+        val prevResiText = etResi.text.toString()
+
+        when (item.type) {
+            DragType.KODE_K -> {
+                val targetK = item.value.trim()
+                val removedTokens = ArrayList<String>().apply { add(targetK) }
+                val ks = parseKodeList().filterNot { it.equals(targetK, ignoreCase = true) }
+                // Hapus juga pasangan di K & Resi jika mengandung Kode K yang salah ini
+                val lines = parseResiLines().filterNot { line ->
+                    val kPart = line.substringBefore(':').trim()
+                    val match = kPart.equals(targetK, ignoreCase = true)
+                    if (match) {
+                        val rPart = line.substringAfter(':', "").trim()
+                        if (rPart.isNotEmpty()) {
+                            removedTokens.add(rPart)
+                            addedAt.remove(rPart)
+                            rVotes.remove(rPart)
+                        }
+                    }
+                    match
+                }
+
+                addedAt.remove(targetK)
+                kVotes.remove(targetK)
+                if (pendingK.equals(targetK, ignoreCase = true)) pendingK = null
+
+                isSyncingUi = true
+                etKode.setText(ks.joinToString(", "))
+                etResi.setText(lines.joinToString("\n"))
+                isSyncingUi = false
+
+                saveNow()
+                updateCount()
+                flash("🗑 Kode K $targetK dihapus", warn = false, matched = false)
+                showUndoBanner(
+                    "Dihapus: $targetK",
+                    UndoSnapshot(targetK, prevKodeText, prevResiText, removedTokens)
+                )
+            }
+
+            DragType.PAIR_LINE -> {
+                val targetLine = item.value.trim()
+                val lines = parseResiLines().filterNot { it == targetLine }
+                val kPart = targetLine.substringBefore(':').trim()
+                val rPart = targetLine.substringAfter(':', "").trim()
+                val removedTokens = listOf(kPart, rPart).filter { it.isNotEmpty() }
+
+                // Hapus juga Kode K terkait agar tidak tertinggal sebagai "K tanpa resi"
+                val ks = if (kPart.isNotEmpty()) {
+                    parseKodeList().filterNot { it.equals(kPart, ignoreCase = true) }
+                } else {
+                    parseKodeList()
+                }
+
+                if (kPart.isNotEmpty()) {
+                    addedAt.remove(kPart)
+                    kVotes.remove(kPart)
+                    if (pendingK.equals(kPart, ignoreCase = true)) pendingK = null
+                }
+                if (rPart.isNotEmpty()) {
+                    addedAt.remove(rPart)
+                    rVotes.remove(rPart)
+                    if (pendingResi.equals(rPart, ignoreCase = true)) pendingResi = null
+                }
+
+                isSyncingUi = true
+                etKode.setText(ks.joinToString(", "))
+                etResi.setText(lines.joinToString("\n"))
+                isSyncingUi = false
+
+                saveNow()
+                updateCount()
+                flash("🗑 Dihapus: $targetLine", warn = false, matched = false)
+                showUndoBanner(
+                    "Dihapus: $targetLine",
+                    UndoSnapshot(targetLine, prevKodeText, prevResiText, removedTokens)
+                )
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachDragBehavior(targetView: View, type: DragType, value: String) {
+        val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
+        val handler = Handler(Looper.getMainLooper())
+        var downX = 0f
+        var downY = 0f
+        var dragTriggered = false
+
+        val startDragRunnable = Runnable {
+            dragTriggered = true
+            vibrate(30L)
+            targetView.animate().alpha(0.32f).scaleX(0.92f).scaleY(0.92f).setDuration(120).start()
+            val dragData = ClipData.newPlainText(type.name, value)
+            val shadow = ElevatedDragShadowBuilder(targetView)
+            val payload = DragItem(type, value, targetView)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                targetView.startDragAndDrop(dragData, shadow, payload, 0)
+            } else {
+                @Suppress("DEPRECATION")
+                targetView.startDrag(dragData, shadow, payload, 0)
+            }
+        }
+
+        targetView.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.x
+                    downY = event.y
+                    dragTriggered = false
+                    handler.postDelayed(startDragRunnable, 210L)
+                    false
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragTriggered && (abs(event.x - downX) > touchSlop || abs(event.y - downY) > touchSlop)) {
+                        handler.removeCallbacks(startDragRunnable)
+                    }
+                    false
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    handler.removeCallbacks(startDragRunnable)
+                    if (!dragTriggered) {
+                        v.performClick()
+                    }
+                    false
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    handler.removeCallbacks(startDragRunnable)
+                    false
+                }
+
+                else -> false
+            }
+        }
+
+        targetView.setOnClickListener {
+            Toast.makeText(this, "Tahan & geser ke ikon sampah untuk menghapus", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** Bayangan kartu melayang saat item ditarik ke tombol sampah */
+    private class ElevatedDragShadowBuilder(view: View) : View.DragShadowBuilder(view) {
+        private val scale = 1.08f
+        private val pad = 12
+
+        override fun onProvideShadowMetrics(outShadowSize: Point, outShadowTouchPoint: Point) {
+            val w = (view.width * scale).toInt() + pad * 2
+            val h = (view.height * scale).toInt() + pad * 2
+            outShadowSize.set(w.coerceAtLeast(1), h.coerceAtLeast(1))
+            outShadowTouchPoint.set(w / 2, h / 2)
+        }
+
+        override fun onDrawShadow(canvas: Canvas) {
+            canvas.save()
+            canvas.translate(pad.toFloat(), pad.toFloat())
+            canvas.scale(scale, scale)
+            view.draw(canvas)
+
+            // Bingkai aksen merah tipis menandakan mode hapus
+            val border = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 3f
+                color = Color.parseColor("#DC2626")
+            }
+            val r = view.height * 0.25f
+            canvas.drawRoundRect(0f, 0f, view.width.toFloat(), view.height.toFloat(), r, r, border)
+            canvas.restore()
+        }
+    }
+
+    private fun updateModeUi() {
+        if (rawTextMode) {
+            btnToggleEdit.text = "Kartu"
+            btnToggleEdit.setBackgroundResource(R.drawable.bg_chip_on)
+            btnToggleEdit.setTextColor(Color.WHITE)
+
+            scrollKodeChips.visibility = View.GONE
+            tvEmptyKode.visibility = View.GONE
+            etKode.visibility = View.VISIBLE
+        } else {
+            btnToggleEdit.text = "Teks"
+            btnToggleEdit.setBackgroundResource(R.drawable.bg_chip_off)
+            btnToggleEdit.setTextColor(ContextCompat.getColor(this, R.color.text_sub))
+
+            etKode.visibility = View.GONE
+            scrollKodeChips.visibility = View.VISIBLE
+        }
+        updateCount()
+    }
+
+    private fun parseKodeList(): List<String> =
+        etKode.text.toString().split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun parseResiLines(): List<String> =
+        etResi.text.toString().split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+
+    private fun rebuildVisualLists(ks: List<String>, lines: List<String>) {
+        // 1. Bangun ulang chip Kode K
+        chipGroupKode.removeAllViews()
+        for (k in ks) {
+            val chipBg = GradientDrawable().apply {
+                cornerRadius = dp(8f)
+                setColor(Color.parseColor("#FEF3C7"))
+                setStroke(dpInt(1f), Color.parseColor("#F59E0B"))
+            }
+            val chipView = TextView(this).apply {
+                text = "⋮⋮ $k"
+                typeface = Typeface.MONOSPACE
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.parseColor("#92400E"))
+                setTypeface(typeface, Typeface.BOLD)
+                background = chipBg
+                setPadding(dpInt(9f), dpInt(5f), dpInt(11f), dpInt(5f))
+                isClickable = true
+                isFocusable = true
+            }
+            attachDragBehavior(chipView, DragType.KODE_K, k)
+            chipGroupKode.addView(chipView)
+        }
+        tvEmptyKode.visibility = if (!rawTextMode && ks.isEmpty()) View.VISIBLE else View.GONE
+
+        // 2. Bangun ulang baris K & Resi
+        listResiRows.removeAllViews()
+        for (line in lines) {
+            val rowBg = GradientDrawable().apply {
+                cornerRadius = dp(8f)
+                setColor(Color.parseColor("#F8FAFC"))
+                setStroke(dpInt(1f), Color.parseColor("#E2E8F0"))
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = rowBg
+                setPadding(dpInt(8f), dpInt(6f), dpInt(10f), dpInt(6f))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dpInt(5f)
+                }
+                isClickable = true
+                isFocusable = true
+            }
+
+            val grip = TextView(this).apply {
+                text = "⋮⋮"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(0, 0, dpInt(6f), 0)
+            }
+            row.addView(grip)
+
+            if (line.contains(':')) {
+                val kPart = line.substringBefore(':').trim()
+                val rPart = line.substringAfter(':').trim()
+
+                val kBadgeBg = GradientDrawable().apply {
+                    cornerRadius = dp(5f)
+                    setColor(Color.parseColor("#E0F2FE"))
+                }
+                val kBadge = TextView(this).apply {
+                    text = kPart
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    setTextColor(Color.parseColor("#0369A1"))
+                    setTypeface(typeface, Typeface.BOLD)
+                    background = kBadgeBg
+                    setPadding(dpInt(7f), dpInt(2f), dpInt(7f), dpInt(2f))
+                }
+
+                val sep = TextView(this).apply {
+                    text = " : "
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    setTextColor(Color.parseColor("#64748B"))
+                }
+
+                val rText = TextView(this).apply {
+                    text = rPart
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+                    setTypeface(typeface, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+
+                row.addView(kBadge)
+                row.addView(sep)
+                row.addView(rText)
+            } else {
+                val plain = TextView(this).apply {
+                    text = line
+                    typeface = Typeface.MONOSPACE
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(plain)
+            }
+
+            attachDragBehavior(row, DragType.PAIR_LINE, line)
+            listResiRows.addView(row)
+        }
+
+        val showCards = currentTab == 0 && !rawTextMode
+        tvEmptyResi.visibility = if (showCards && lines.isEmpty()) View.VISIBLE else View.GONE
+    }
+
+    private fun dp(v: Float): Float = v * resources.displayMetrics.density
+    private fun dpInt(v: Float): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    // ---------------------------------------------------------------- kamera
 
     private fun startCamera() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
@@ -329,8 +941,6 @@ class MainActivity : AppCompatActivity() {
             refreshZoomUi(1f)
         }, ContextCompat.getMainExecutor(this))
     }
-
-    // ---------------------------------------------------------------- kamera: lampu & zoom
 
     private fun toggleTorch() {
         val cam = camera ?: return
@@ -554,7 +1164,6 @@ class MainActivity : AppCompatActivity() {
         val box = job.frame.boxVis
         val s = job.frame.scaleToScreen
 
-        // 1. Deteksi Kode K + koordinat di layar
         val bestKPair = job.ocr.ks.minByOrNull { distance(it.second, box) }
         val k = bestKPair?.first
         if (k != null) {
@@ -563,7 +1172,6 @@ class MainActivity : AppCompatActivity() {
             if (n >= K_VOTES) addK(k)
         }
 
-        // 2. Deteksi Resi
         val jResi = job.allRaws.mapNotNull { RESI_REGEX.find(it.uppercase())?.value }.distinct()
         val genericAll = if (jResi.isNotEmpty()) emptyList() else job.codeRaws
             .filter { GENERIC_REGEX.matches(it) && it.count { c -> c.isDigit() } >= GENERIC_MIN_DIGITS }
@@ -602,7 +1210,6 @@ class MainActivity : AppCompatActivity() {
             viaOcr = true
         }
 
-        // 3. Petakan koordinat kotak pelacakan Kode K & Resi ke overlay kamera
         val kScreenRect = bestKPair?.second?.let { r ->
             RectF(r.left * s, r.top * s, r.right * s, r.bottom * s)
         }
@@ -626,7 +1233,6 @@ class MainActivity : AppCompatActivity() {
         }
         scanBox.updateTargets(kScreenRect, k, resiScreenRect, trackedResiCode)
 
-        // 4. Perbarui indikator status di kotak kamera
         val activePendingK = pendingK?.takeIf { now - pendingKAt < PAIR_WINDOW_MS }
         val activePendingR = pendingResi?.takeIf { now - pendingResiAt < PAIR_WINDOW_MS }
 
@@ -697,8 +1303,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreSaved() {
+        isSyncingUi = true
         etKode.setText(prefs.getString("k", ""))
         etResi.setText(prefs.getString("resi", ""))
+        isSyncingUi = false
         updateCount()
     }
 
@@ -810,15 +1418,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun append(et: EditText, value: String, sep: String = ", ") {
+        isSyncingUi = true
         val cur = et.text.toString().trim().trimEnd(',').trim()
         et.setText(if (cur.isEmpty()) value else cur + sep + value)
         et.setSelection(et.text.length)
+        isSyncingUi = false
+        saveNow()
     }
 
     private fun updateCount() {
         val resiText = etResi.text.toString()
-        val nr = resiText.split('\n').count { it.isNotBlank() }
-        val ks = etKode.text.toString().split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        val lines = parseResiLines()
+        val nr = lines.size
+        val ks = parseKodeList()
         val pairedTokens = resiText.split(Regex("[^A-Za-z0-9]+")).toHashSet()
         val orphans = ks.filter { it !in pairedTokens }
         val orphanText = orphans.joinToString("\n")
@@ -828,9 +1440,28 @@ class MainActivity : AppCompatActivity() {
         tabResi.text = "K & Resi  $nr"
         tabOrphan.text = "K tanpa resi  ${orphans.size}"
 
+        rebuildVisualLists(ks, lines)
+
         val onResi = currentTab == 0
-        etResi.visibility = if (onResi) View.VISIBLE else View.GONE
-        etOrphan.visibility = if (onResi) View.GONE else View.VISIBLE
+        if (onResi) {
+            etOrphan.visibility = View.GONE
+            if (rawTextMode) {
+                scrollResiRows.visibility = View.GONE
+                tvEmptyResi.visibility = View.GONE
+                etResi.visibility = View.VISIBLE
+            } else {
+                etResi.visibility = View.GONE
+                scrollResiRows.visibility = View.VISIBLE
+                scrollResiRows.post { scrollResiRows.fullScroll(View.FOCUS_DOWN) }
+            }
+        } else {
+            scrollResiRows.visibility = View.GONE
+            tvEmptyResi.visibility = View.GONE
+            etResi.visibility = View.GONE
+            etOrphan.visibility = View.VISIBLE
+        }
+        scrollKodeChips.post { scrollKodeChips.fullScroll(View.FOCUS_DOWN) }
+
         styleChip(tabResi, selected = onResi, alert = false)
         styleChip(tabOrphan, selected = !onResi, alert = orphans.isNotEmpty())
     }
@@ -860,15 +1491,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun confirmClear() {
         AlertDialog.Builder(this)
-            .setMessage("Hapus semua hasil scan?")
-            .setPositiveButton("Hapus") { _, _ ->
+            .setMessage("Hapus semua hasil scan?\n\nTips: Untuk menghapus 1 item saja, tahan dan geser item ke ikon sampah ini.")
+            .setPositiveButton("Hapus Semua") { _, _ ->
+                hideUndoBanner(immediate = true)
+                isSyncingUi = true
                 etKode.setText("")
                 etResi.setText("")
+                isSyncingUi = false
                 kVotes.clear()
                 rVotes.clear()
                 addedAt.clear()
                 pendingK = null
                 pendingResi = null
+                saveNow()
                 updateCount()
                 scanBox.updateTargets(null, null, null, null)
                 scanBox.setScanState(ScanBoxView.ScanState.IDLE, "ARAHKAN KE KODE K & RESI")
@@ -885,6 +1520,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        undoHandler.removeCallbacks(hideUndoRunnable)
+        undoProgressAnimator?.cancel()
         cameraExecutor.shutdown()
         barcodeScanner.close()
         textRecognizer.close()
