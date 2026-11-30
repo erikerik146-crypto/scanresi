@@ -27,7 +27,7 @@ class UpdateManager(private val act: AppCompatActivity) {
 
     companion object {
         /**
-         * ISI dengan alamat repo GitHub Anda: "erikerik146-crypto/scanresi".
+         * ISI dengan alamat repo GitHub Anda: "namaakun/namarepo".
          * Repo harus PUBLIK supaya bisa diunduh tanpa login.
          */
         const val REPO = "erikerik146-crypto/scanresi"

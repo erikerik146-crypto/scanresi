@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="ic_launcher_background">#FFFFFF</color>
+
+    <!-- Warna aplikasi: tetap terang, tidak mengikuti tema gelap Android -->
+    <color name="white">#FFFFFF</color>
+    <color name="bg">#F3F4F6</color>
+    <color name="surface">#FFFFFF</color>
+    <color name="line">#E5E7EB</color>
+    <color name="text">#1F2328</color>
+    <color name="text_sub">#6B7280</color>
+    <color name="accent">#FF981E</color>
+    <color name="accent_dark">#D97700</color>
 </resources>

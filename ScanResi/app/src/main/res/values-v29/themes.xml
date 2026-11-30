@@ -1,0 +1,6 @@
+<resources>
+    <!-- Android 10+: larang "mode gelap paksa" bawaan HP mengubah warna aplikasi -->
+    <style name="Theme.ScanResi" parent="Base.Theme.ScanResi">
+        <item name="android:forceDarkAllowed">false</item>
+    </style>
+</resources>

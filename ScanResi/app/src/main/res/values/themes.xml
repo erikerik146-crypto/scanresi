@@ -1,3 +1,16 @@
 <resources>
-    <style name="Theme.ScanResi" parent="Theme.MaterialComponents.DayNight.NoActionBar" />
+    <!-- Tema TERANG saja (bukan DayNight), supaya teks selalu terbaca di HP bertema gelap -->
+    <style name="Base.Theme.ScanResi" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/accent</item>
+        <item name="colorPrimaryVariant">@color/accent_dark</item>
+        <item name="colorOnPrimary">@color/white</item>
+        <item name="colorSecondary">@color/accent</item>
+        <item name="android:windowBackground">@color/bg</item>
+        <item name="android:statusBarColor">@color/white</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/text_sub</item>
+    </style>
+
+    <style name="Theme.ScanResi" parent="Base.Theme.ScanResi" />
 </resources>
