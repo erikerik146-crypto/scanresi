@@ -9,18 +9,19 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Point
 import android.graphics.Rect
 import android.graphics.RectF
 import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Size
 import android.view.MotionEvent
 import android.view.View
@@ -30,8 +31,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
@@ -72,12 +73,10 @@ class MainActivity : AppCompatActivity() {
         private val RESI_REGEX = Regex("J[A-Z]\\d{9,12}")
 
         // Barcode ekspedisi lain (SPX, JNE, dll): huruf/angka/strip dengan minimal 8 digit.
-        // Syarat 8 digit membuang kode sortir seperti 100-MES13C-22A (hanya 7 digit).
         private val GENERIC_REGEX = Regex("[A-Za-z0-9][A-Za-z0-9\\-]{7,31}")
         private const val GENERIC_MIN_DIGITS = 8
 
         // Nomor resi dari teks OCR (cadangan bila barcode tidak terbaca).
-        // Huruf yang sering salah baca (O, I, l, S, B) diterima lalu dikoreksi jadi angka.
         private val RESI_OCR_REGEX = Regex("(?<![A-Za-z0-9])(J[A-Z])([0-9OoIlLiSsBZ|!]{10})(?![0-9])")
 
         // Resi dari tulisan "No. Resi: CM02290246871" di label (cadangan, mis. JNE/Shopee)
@@ -85,10 +84,6 @@ class MainActivity : AppCompatActivity() {
 
         // Kode K: huruf K + 0-2 huruf + 5 atau 6 digit, contoh K158724, KE452248, KE45249
         private const val K_DIGITS = 6
-        // Boleh ada 0-2 huruf kapital setelah K: K158850, KE452248, dst.
-        // Huruf awalan (KE...) TIDAK boleh huruf yang sering salah baca jadi angka (I, L, O, S, B, G, Z),
-        // supaya "KL58852" dibaca K158852 dan bukan awalan "L".
-        // Karakter yang dikoreksi jadi angka: O/o=0, I/l/L/i/|/!=1, Z=2, S/s=5, B=8 (lihat fixDigits).
         private val K_REGEX =
             Regex("(?<![A-Za-z])K([ACDEFHJKMNPQRTUVWXY]{0,2})\\s?([0-9OoIlLiSsBZ|!]{5,6})(?![0-9])")
 
@@ -96,13 +91,11 @@ class MainActivity : AppCompatActivity() {
         private const val K_VOTES = 2        // kode K (hasil OCR)
         private const val GENERIC_VOTES = 2  // barcode ekspedisi lain
         private const val WEAK_VOTES = 3     // resi dari OCR (cadangan, lebih ketat)
-        // Barcode berbentuk JY... (ada checksum) langsung dimasukkan pada pembacaan pertama
 
         // Area baca barcode dibuat sedikit lebih besar dari kotak yang digambar (toleransi)
         private const val CROP_INFLATE = 1.25f
 
         // FORMAT OUTPUT textbox bawah, satu baris per paket. {K} = kode K, {RESI} = nomor resi.
-        // Contoh lain: "{K}, {RESI}"  atau  "{K}\t{RESI}"  atau  "{RESI} - {K}"
         private const val OUTPUT_FORMAT = "{K} : {RESI}"
 
         // K dan resi dipasangkan bila keduanya terbaca dalam rentang waktu ini (ms)
@@ -115,7 +108,9 @@ class MainActivity : AppCompatActivity() {
         val crop: Bitmap,     // isi kotak scanner (untuk barcode)
         val boxVis: Rect,     // kotak scanner dalam koordinat vis
         val width: Int,
-        val height: Int
+        val height: Int,
+        val scaleToScreen: Float,
+        val cropOffsetVis: Point
     )
 
     private class OcrResult(
@@ -172,6 +167,7 @@ class MainActivity : AppCompatActivity() {
     private var lastCommitAt = 0L
     private var lastCommitMsg = ""
     private var lastCommitWarn = false
+    private var lastCommitMatched = false
     private var defaultStatusColor = Color.BLACK
 
     // Kapan sebuah nilai terakhir dimasukkan (untuk membedakan "baru discan" dari "discan ulang")
@@ -243,8 +239,8 @@ class MainActivity : AppCompatActivity() {
         etKode.addTextChangedListener(saver)
         etResi.addTextChangedListener(saver)
 
-        // Cek update otomatis (diam kalau tidak ada); tombol panah = cek manual
-        findViewById<ImageButton>(R.id.btnUpdate).setOnClickListener { updater.check(manual = true) }
+        // Cek update otomatis (diam kalau tidak ada); tombol Update = cek manual
+        findViewById<View>(R.id.btnUpdate).setOnClickListener { updater.check(manual = true) }
         updater.check(manual = false)
 
         cameraExecutor = Executors.newSingleThreadExecutor()
@@ -298,9 +294,6 @@ class MainActivity : AppCompatActivity() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
-
-            // Preview dan analisis sama-sama 16:9 supaya kotak di layar
-            // tepat sama dengan area yang dibaca
             val aspect = AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
 
             val previewSelector = ResolutionSelector.Builder()
@@ -368,17 +361,14 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- analisis frame
 
-    /**
-     * Hasil satu frame. Barcode (di dalam kotak) dan OCR (seluruh layar) berjalan terpisah;
-     * kalau salah satu gagal, hasil yang lain tetap dipakai. Callback berjalan di main thread.
-     */
     private inner class FrameJob(
         val frame: Frame,
         zxingRaws: List<String>,
-        val widths: MutableMap<String, Int>   // lebar tiap barcode, untuk memilih yang terbesar
+        val widths: MutableMap<String, Int>
     ) {
-        var allRaws: List<String> = zxingRaws    // semua isi barcode (tampilan + pencarian JY...)
-        var codeRaws: List<String> = zxingRaws   // barcode non-QR (untuk resi ekspedisi lain)
+        var allRaws: List<String> = zxingRaws
+        var codeRaws: List<String> = zxingRaws
+        val barcodeBoxes = HashMap<String, Rect>()
         var ocr = OcrResult(emptyList(), emptyList(), emptyList())
         var error: String? = null
         private var pending = 2
@@ -424,7 +414,6 @@ class MainActivity : AppCompatActivity() {
             }
 
             try {
-                // Pembaca cadangan (ZXing) langsung di thread ini; isi kotak kecil jadi cepat
                 val widths = HashMap<String, Int>()
                 val job = FrameJob(frame, decodeZxing(frame.crop, widths), widths)
 
@@ -437,8 +426,12 @@ class MainActivity : AppCompatActivity() {
                             .filter { it.isNotEmpty() }
                         for (b in barcodes) {
                             val v = b.rawValue?.trim() ?: continue
-                            val w = b.boundingBox?.width() ?: 0
-                            if (w > (job.widths[v] ?: 0)) job.widths[v] = w
+                            val bb = b.boundingBox ?: continue
+                            val w = bb.width()
+                            if (w > (job.widths[v] ?: 0)) {
+                                job.widths[v] = w
+                                job.barcodeBoxes[v] = bb
+                            }
                         }
                         job.allRaws = (job.allRaws + all).distinct()
                         job.codeRaws = (job.codeRaws + nonQr).distinct()
@@ -456,10 +449,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Ubah frame kamera jadi gambar tegak, potong persis seperti yang terlihat di layar
-     * (PreviewView FILL_CENTER), lalu potong lagi isi kotak scanner.
-     */
     private fun buildFrame(proxy: ImageProxy, vw: Int, vh: Int, box: RectF): Frame {
         val raw = proxy.toBitmap()
         val rotation = proxy.imageInfo.rotationDegrees
@@ -473,7 +462,6 @@ class MainActivity : AppCompatActivity() {
         val iw = upright.width
         val ih = upright.height
 
-        // Skala layar -> gambar (FILL_CENTER: gambar diperbesar sampai menutup layar, tengahnya dipotong)
         val s = max(vw.toFloat() / iw, vh.toFloat() / ih)
         val visW = min(iw, (vw / s).roundToInt()).coerceAtLeast(1)
         val visH = min(ih, (vh / s).roundToInt()).coerceAtLeast(1)
@@ -481,7 +469,6 @@ class MainActivity : AppCompatActivity() {
         val visT = (ih - visH) / 2
         val vis = Bitmap.createBitmap(upright, visL, visT, visW, visH)
 
-        // Isi kotak scanner, dibesarkan sedikit sebagai toleransi
         val padX = box.width() * (CROP_INFLATE - 1f) / 2f
         val padY = box.height() * (CROP_INFLATE - 1f) / 2f
         val l = ((box.left - padX) / s).toInt().coerceIn(0, visW - 1)
@@ -496,10 +483,9 @@ class MainActivity : AppCompatActivity() {
             (box.right / s).toInt().coerceIn(0, visW),
             (box.bottom / s).toInt().coerceIn(0, visH)
         )
-        return Frame(vis, crop, boxVis, iw, ih)
+        return Frame(vis, crop, boxVis, iw, ih, s, Point(l, t))
     }
 
-    /** Baca semua barcode di gambar dengan ZXing, kembalikan isi teksnya. */
     private fun decodeZxing(bmp: Bitmap, widths: MutableMap<String, Int>): List<String> {
         return try {
             val w = bmp.width
@@ -563,29 +549,25 @@ class MainActivity : AppCompatActivity() {
         return OcrResult(ks, resi, labels.distinct())
     }
 
-    /** Dipanggil di main thread setelah barcode dan OCR satu frame selesai. */
     private fun handleFrame(job: FrameJob) {
         val now = SystemClock.elapsedRealtime()
         val box = job.frame.boxVis
+        val s = job.frame.scaleToScreen
 
-        // Kode K: ambil yang terdekat ke kotak scanner, masuk textbox setelah terbaca K_VOTES kali
-        val k = job.ocr.ks.minByOrNull { distance(it.second, box) }?.first
+        // 1. Deteksi Kode K + koordinat di layar
+        val bestKPair = job.ocr.ks.minByOrNull { distance(it.second, box) }
+        val k = bestKPair?.first
         if (k != null) {
             val n = (kVotes[k] ?: 0) + 1
             kVotes[k] = n
             if (n >= K_VOTES) addK(k)
         }
 
-        // Kode resi. Urutan prioritas:
-        //   1. barcode berbentuk JY... (langsung masuk)
-        //   2. barcode lain yang mirip nomor resi, mis. SPX/JNE (masuk setelah terbaca 2 kali)
-        //   3. teks resi hasil OCR di sekitar kotak (masuk setelah terbaca 3 kali)
+        // 2. Deteksi Resi
         val jResi = job.allRaws.mapNotNull { RESI_REGEX.find(it.uppercase())?.value }.distinct()
         val genericAll = if (jResi.isNotEmpty()) emptyList() else job.codeRaws
             .filter { GENERIC_REGEX.matches(it) && it.count { c -> c.isDigit() } >= GENERIC_MIN_DIGITS }
             .distinct()
-        // Kalau ada beberapa barcode (mis. resi + nomor pesanan Shopee), pilih satu:
-        // yang cocok dengan tulisan "No. Resi:", kalau tidak ada yang barcode terlebar
         val generic = if (genericAll.size <= 1) genericAll else listOf(
             genericAll.firstOrNull { it.uppercase() in job.ocr.labelResi }
                 ?: genericAll.maxByOrNull { job.widths[it] ?: 0 }!!
@@ -620,12 +602,67 @@ class MainActivity : AppCompatActivity() {
             viaOcr = true
         }
 
-        // Status: tampilkan apa yang sedang terbaca supaya kelihatan bagian mana yang gagal
+        // 3. Petakan koordinat kotak pelacakan Kode K & Resi ke overlay kamera
+        val kScreenRect = bestKPair?.second?.let { r ->
+            RectF(r.left * s, r.top * s, r.right * s, r.bottom * s)
+        }
+
+        val trackedResiCode = shownResi.firstOrNull()
+            ?: job.barcodeBoxes.maxByOrNull { it.value.width() }?.key
+        val rawBarcodeBox = trackedResiCode?.let { code ->
+            job.barcodeBoxes[code]
+                ?: job.barcodeBoxes.entries.firstOrNull { it.key.contains(code, ignoreCase = true) }?.value
+        } ?: job.barcodeBoxes.values.maxByOrNull { it.width() }
+
+        val resiScreenRect = rawBarcodeBox?.let { bb ->
+            val ox = job.frame.cropOffsetVis.x
+            val oy = job.frame.cropOffsetVis.y
+            RectF(
+                (ox + bb.left) * s,
+                (oy + bb.top) * s,
+                (ox + bb.right) * s,
+                (oy + bb.bottom) * s
+            )
+        }
+        scanBox.updateTargets(kScreenRect, k, resiScreenRect, trackedResiCode)
+
+        // 4. Perbarui indikator status di kotak kamera
+        val activePendingK = pendingK?.takeIf { now - pendingKAt < PAIR_WINDOW_MS }
+        val activePendingR = pendingResi?.takeIf { now - pendingResiAt < PAIR_WINDOW_MS }
+
+        when {
+            now - lastCommitAt < 1200L && lastCommitWarn -> {
+                scanBox.setScanState(ScanBoxView.ScanState.DUPLICATE, lastCommitMsg.uppercase())
+            }
+            now - lastCommitAt < 1200L && lastCommitMatched -> {
+                scanBox.setScanState(ScanBoxView.ScanState.MATCHED, lastCommitMsg.uppercase())
+            }
+            activePendingK != null -> {
+                val remain = 1f - (now - pendingKAt).toFloat() / PAIR_WINDOW_MS
+                scanBox.setScanState(
+                    ScanBoxView.ScanState.K_READY,
+                    "K: $activePendingK • SCAN RESI",
+                    remain
+                )
+            }
+            activePendingR != null -> {
+                val remain = 1f - (now - pendingResiAt).toFloat() / PAIR_WINDOW_MS
+                scanBox.setScanState(
+                    ScanBoxView.ScanState.RESI_READY,
+                    "RESI SIAP • SCAN KODE K",
+                    remain
+                )
+            }
+            else -> {
+                scanBox.setScanState(ScanBoxView.ScanState.IDLE, "ARAHKAN KE KODE K & RESI")
+            }
+        }
+
         val live = "Resi: " + shownResi.joinToString().ifEmpty { "-" } +
             (if (viaOcr && shownResi.isNotEmpty()) " (OCR)" else "") +
             "  |  K: " + (k ?: "-") +
-            (if (pendingK != null && pendingResi == null) "  (K siap, tunggu resi)"
-            else if (pendingResi != null && pendingK == null) "  (resi siap, tunggu K)"
+            (if (activePendingK != null) "  (K siap, tunggu resi)"
+            else if (activePendingR != null) "  (resi siap, tunggu K)"
             else "")
         val line1 = if (now - lastCommitAt < 1200) lastCommitMsg else live
         val seen = job.allRaws.joinToString().ifEmpty { "-" }.take(60)
@@ -645,10 +682,11 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- hasil scan + bunyi + getar
 
-    private fun flash(msg: String, warn: Boolean = false) {
+    private fun flash(msg: String, warn: Boolean = false, matched: Boolean = false) {
         lastCommitAt = SystemClock.elapsedRealtime()
         lastCommitMsg = msg
         lastCommitWarn = warn
+        lastCommitMatched = matched
     }
 
     private fun saveNow() {
@@ -664,21 +702,15 @@ class MainActivity : AppCompatActivity() {
         updateCount()
     }
 
-    /**
-     * Peringatan saat paket yang sama discan ulang: teks merah, bunyi lain, getar dua kali.
-     * Tidak berbunyi untuk nilai yang baru saja dimasukkan (label masih di depan kamera),
-     * dan bunyi dibatasi sekali tiap 2,5 detik.
-     */
     private fun warnDuplicate(value: String, what: String) {
         val now = SystemClock.elapsedRealtime()
         if (now - (addedAt[value] ?: 0L) < 3000L) return
-        flash("⚠ $what sudah ada: $value", warn = true)
+        flash("⚠ $what sudah ada: $value", warn = true, matched = false)
         if (now - lastWarnAt > 2500L) {
             lastWarnAt = now
             try {
                 tone?.startTone(ToneGenerator.TONE_PROP_NACK, 300)
             } catch (e: Exception) {
-                // abaikan
             }
             vibratePattern(longArrayOf(0, 120, 90, 120))
         }
@@ -700,11 +732,9 @@ class MainActivity : AppCompatActivity() {
                 vibrator.vibrate(pattern, -1)
             }
         } catch (e: Exception) {
-            // perangkat tanpa motor getar
         }
     }
 
-    /** Resi terbaca (sudah lolos pemungutan suara). Dipasangkan dengan K bila K sudah ada. */
     private fun addResi(resi: String) {
         if (etResi.text.toString().contains(resi)) {
             warnDuplicate(resi, "Resi")
@@ -715,9 +745,7 @@ class MainActivity : AppCompatActivity() {
         tryPair()
     }
 
-    /** K terbaca. Langsung masuk textbox atas, lalu dipasangkan dengan resi untuk textbox bawah. */
     private fun addK(k: String) {
-        // K ini sudah pernah dipasangkan (ada di textbox bawah): abaikan
         if (etResi.text.toString().contains(k)) {
             warnDuplicate(k, "Kode K")
             return
@@ -726,7 +754,7 @@ class MainActivity : AppCompatActivity() {
             addedAt[k] = SystemClock.elapsedRealtime()
             append(etKode, k)
             updateCount()
-            flash("✔ K $k")
+            flash("✔ K $k", warn = false, matched = false)
             notifyScan(isResi = false)
         }
         pendingK = k
@@ -734,7 +762,6 @@ class MainActivity : AppCompatActivity() {
         tryPair()
     }
 
-    /** Kalau K dan resi sama-sama sudah ada, tulis satu baris sesuai OUTPUT_FORMAT. */
     private fun tryPair() {
         val now = SystemClock.elapsedRealtime()
         val k = pendingK?.takeIf { now - pendingKAt < PAIR_WINDOW_MS } ?: return
@@ -746,11 +773,10 @@ class MainActivity : AppCompatActivity() {
         pendingK = null
         pendingResi = null
         updateCount()
-        flash("✔ $k : $r")
+        flash("✔ $k : $r", warn = false, matched = true)
         notifyScan(isResi = true)
     }
 
-    /** Bip dan getar tiap ada data baru masuk. Resi: panjang, K: pendek. */
     private fun notifyScan(isResi: Boolean) {
         try {
             tone?.startTone(
@@ -758,7 +784,6 @@ class MainActivity : AppCompatActivity() {
                 if (isResi) 200 else 120
             )
         } catch (e: Exception) {
-            // abaikan, bunyi hanya pelengkap
         }
         vibrate(if (isResi) 150L else 70L)
     }
@@ -781,7 +806,6 @@ class MainActivity : AppCompatActivity() {
                 vibrator.vibrate(ms)
             }
         } catch (e: Exception) {
-            // perangkat tanpa motor getar
         }
     }
 
@@ -791,12 +815,10 @@ class MainActivity : AppCompatActivity() {
         et.setSelection(et.text.length)
     }
 
-    /** Segarkan jumlah, daftar "K tanpa resi", dan tampilan tab. Aman dipanggil kapan saja. */
     private fun updateCount() {
         val resiText = etResi.text.toString()
         val nr = resiText.split('\n').count { it.isNotBlank() }
         val ks = etKode.text.toString().split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
-        // K yang belum muncul di daftar "K : Resi" = belum punya resi
         val pairedTokens = resiText.split(Regex("[^A-Za-z0-9]+")).toHashSet()
         val orphans = ks.filter { it !in pairedTokens }
         val orphanText = orphans.joinToString("\n")
@@ -848,6 +870,8 @@ class MainActivity : AppCompatActivity() {
                 pendingK = null
                 pendingResi = null
                 updateCount()
+                scanBox.updateTargets(null, null, null, null)
+                scanBox.setScanState(ScanBoxView.ScanState.IDLE, "ARAHKAN KE KODE K & RESI")
                 tvStatus.text = "Siap scan"
             }
             .setNegativeButton("Batal", null)
