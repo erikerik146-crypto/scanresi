@@ -12,8 +12,8 @@ android {
         minSdk = 24
         targetSdk = 34
         // Naikkan KEDUANYA tiap rilis. versionName harus sama dengan tag GitHub (tanpa huruf v).
-        versionCode = 12
-        versionName = "1.9.2"
+        versionCode = 13
+        versionName = "2.0.0"
 
         // Hanya prosesor HP modern, supaya APK jauh lebih kecil (update lebih cepat diunduh)
         ndk {
