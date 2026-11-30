@@ -5,7 +5,7 @@
     android:background="@color/bg"
     android:orientation="vertical">
 
-    <!-- Bilah atas -->
+    <!-- Bilah atas: Logo + Versi + Tombol Update terisolasi -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="56dp"
@@ -13,7 +13,7 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingStart="12dp"
-        android:paddingEnd="6dp">
+        android:paddingEnd="12dp">
 
         <ImageView
             android:layout_width="32dp"
@@ -45,25 +45,34 @@
                 android:textSize="11sp" />
         </LinearLayout>
 
-        <ImageButton
+        <LinearLayout
             android:id="@+id/btnUpdate"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:background="@drawable/bg_chip_off"
+            android:clickable="true"
             android:contentDescription="Cek update"
-            android:padding="10dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_update" />
+            android:focusable="true"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="12dp"
+            android:paddingEnd="14dp">
 
-        <ImageButton
-            android:id="@+id/btnClear"
-            android:layout_width="44dp"
-            android:layout_height="44dp"
-            android:background="?attr/selectableItemBackgroundBorderless"
-            android:contentDescription="Hapus semua"
-            android:padding="10dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_delete" />
+            <ImageView
+                android:layout_width="16dp"
+                android:layout_height="16dp"
+                android:contentDescription="Ikon update"
+                android:src="@drawable/ic_update" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:text="Update"
+                android:textColor="@color/text"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
     </LinearLayout>
 
     <View
@@ -160,9 +169,9 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="@color/white"
+        android:gravity="center_vertical"
         android:maxLines="4"
         android:minHeight="40dp"
-        android:gravity="center_vertical"
         android:paddingStart="12dp"
         android:paddingTop="8dp"
         android:paddingEnd="12dp"
@@ -224,6 +233,24 @@
                 android:padding="9dp"
                 android:scaleType="fitCenter"
                 android:src="@drawable/ic_copy" />
+
+            <View
+                android:layout_width="1dp"
+                android:layout_height="20dp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp"
+                android:background="@color/line" />
+
+            <ImageButton
+                android:id="@+id/btnClear"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="?attr/selectableItemBackgroundBorderless"
+                android:contentDescription="Hapus semua"
+                android:padding="9dp"
+                android:scaleType="fitCenter"
+                android:src="@drawable/ic_delete"
+                android:tint="#DC2626" />
         </LinearLayout>
 
         <EditText
