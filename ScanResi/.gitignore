@@ -1,0 +1,14 @@
+# Berisi jalur komputer, jangan masuk repo
+local.properties
+
+# Kunci tanda tangan: JANGAN PERNAH diunggah
+*.jks
+*.keystore
+*.p12
+
+# Hasil build dan berkas IDE
+build/
+.gradle/
+.idea/
+*.iml
+*.apk
