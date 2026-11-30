@@ -39,6 +39,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
 /**
@@ -440,9 +441,7 @@ class UpdateManager(private val activity: AppCompatActivity) {
         val sharedDownloaded = AtomicLong(0L)
         val retryingThreads = AtomicInteger(0)
         val rafLock = Any()
-
-        @Volatile
-        var currentCdnUrl = initialFinalUrl
+        val currentCdnUrl = AtomicReference(initialFinalUrl)
 
         // Pengukur kecepatan EMA (Exponential Moving Average) per 250 ms
         val speedLock = Any()
@@ -510,9 +509,9 @@ class UpdateManager(private val activity: AppCompatActivity) {
                             try {
                                 // Jika gagal lebih dari 1x, refresh URL CDN dari GitHub Releases
                                 val targetUrl = if (attempt > 2) {
-                                    probeWithRetry(initialUrl).finalUrl.also { currentCdnUrl = it }
+                                    probeWithRetry(initialUrl).finalUrl.also { currentCdnUrl.set(it) }
                                 } else {
-                                    currentCdnUrl
+                                    currentCdnUrl.get()
                                 }
 
                                 val conn = (URL(targetUrl).openConnection() as HttpURLConnection).apply {
@@ -688,10 +687,8 @@ class UpdateManager(private val activity: AppCompatActivity) {
             if (activity.isFinishing || activity.isDestroyed) return@post
 
             if (!wasMinimized) {
-                // Dialog sedang dibuka user -> langsung pasang APK
                 installApk(apkFile)
             } else {
-                // User sedang di-minimize (mungkin sedang scan paket) -> tampilkan konfirmasi ringan
                 promptOrInstallReadyApk(apkFile, version, immediate = false)
             }
         }
@@ -749,7 +746,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
             setPadding(padH, padTop, padH, dpInt(8f))
         }
 
-        // Badge status koneksi paralel
         val badgeBg = GradientDrawable().apply {
             cornerRadius = dp(6f)
             setColor(Color.parseColor("#FEF3C7"))
@@ -770,7 +766,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
         }
         root.addView(tvConn)
 
-        // Baris atas progress: Persen di kiri, MB terunduh / total MB di kanan
         val topMetricsRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -801,7 +796,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
         topMetricsRow.addView(tvSize)
         root.addView(topMetricsRow)
 
-        // Progress Bar horizontal
         val progressBar = ProgressBar(
             activity,
             null,
@@ -819,7 +813,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
         }
         root.addView(progressBar)
 
-        // Baris bawah progress: Kecepatan unduh & estimasi sisa waktu
         val tvSpeed = TextView(activity).apply {
             text = "Kecepatan: menghitung..."
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
@@ -849,7 +842,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
                 cancelFlag.set(true)
             }
             .setOnCancelListener {
-                // Tombol Back / ketuk luar dialog -> otomatis minimize (tidak membatalkan unduhan)
                 minimizeToBackground()
             }
             .create()
@@ -918,7 +910,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
         }
     }
 
-    /** Memperbarui tampilan tombol Update di bilah atas MainActivity saat minimized / siap pasang */
     private fun updateTopBarButton() {
         val btnUpdate = activity.findViewById<View>(R.id.btnUpdate) ?: return
         val ivIcon = activity.findViewById<ImageView>(R.id.ivUpdateIcon)
@@ -975,7 +966,7 @@ class UpdateManager(private val activity: AppCompatActivity) {
         }
     }
 
-    // ---------------------------------------------------------------- Notifikasi Latar Belakang (Opsional/Aman)
+    // ---------------------------------------------------------------- Notifikasi Latar Belakang
 
     private fun postSystemNotification(percent: Int, curBytes: Long, totBytes: Long, isDone: Boolean) {
         try {
@@ -1023,7 +1014,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
 
             nm.notify(NOTIF_ID, notif)
         } catch (_: Exception) {
-            // Aman diabaikan jika izin notifikasi Android 13+ belum diaktifkan pengguna
         }
     }
 
@@ -1060,7 +1050,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
             return
         }
 
-        // Android 8.0+ memerlukan izin pasang aplikasi dari sumber ini
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
