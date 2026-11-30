@@ -1520,6 +1520,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        updater.onDestroy()
         undoHandler.removeCallbacks(hideUndoRunnable)
         undoProgressAnimator?.cancel()
         cameraExecutor.shutdown()
