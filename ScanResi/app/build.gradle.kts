@@ -12,8 +12,8 @@ android {
         minSdk = 24
         targetSdk = 34
         // Naikkan KEDUANYA tiap rilis. versionName harus sama dengan tag GitHub (tanpa huruf v).
-        versionCode = 15
-        versionName = "2.2.0"
+        versionCode = 16
+        versionName = "2.2.1"
 
         // Fokus ke arsitektur 64-bit (arm64-v8a) yang dipakai semua HP Android modern.
         // Memangkas ukuran library native ML Kit hampir setengahnya dibanding menggabungkan 32-bit.
