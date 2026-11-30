@@ -12,12 +12,14 @@ android {
         minSdk = 24
         targetSdk = 34
         // Naikkan KEDUANYA tiap rilis. versionName harus sama dengan tag GitHub (tanpa huruf v).
-        versionCode = 14
-        versionName = "2.1.0"
+        versionCode = 15
+        versionName = "2.2.0"
 
-        // Hanya prosesor HP modern, supaya APK jauh lebih kecil (update lebih cepat diunduh)
+        // Fokus ke arsitektur 64-bit (arm64-v8a) yang dipakai semua HP Android modern.
+        // Memangkas ukuran library native ML Kit hampir setengahnya dibanding menggabungkan 32-bit.
+        // (Jika masih ada HP sangat tua sebelum 2017, tambahkan kembali "armeabi-v7a" di list ini.)
         ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            abiFilters += listOf("arm64-v8a")
         }
     }
 
@@ -42,12 +44,30 @@ android {
             applicationIdSuffix = ".debug"
         }
         release {
-            isMinifyEnabled = false
+            // Aktifkan R8 code shrinking & resource shrinking agar ukuran APK jauh lebih kecil
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             signingConfig = if (releaseKeystore != null) {
                 signingConfigs.getByName("release")
             } else {
                 signingConfigs.getByName("debug")
             }
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/*.kotlin_module",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/DEPENDENCIES",
+                "META-INF/*.version"
+            )
         }
     }
 
