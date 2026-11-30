@@ -23,12 +23,14 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.util.Size
 import android.view.MotionEvent
+import android.view.View
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
@@ -76,7 +78,7 @@ class MainActivity : AppCompatActivity() {
 
         // Nomor resi dari teks OCR (cadangan bila barcode tidak terbaca).
         // Huruf yang sering salah baca (O, I, l, S, B) diterima lalu dikoreksi jadi angka.
-        private val RESI_OCR_REGEX = Regex("(?<![A-Za-z0-9])(J[A-Z])([0-9OoIlSsB]{10})(?![0-9])")
+        private val RESI_OCR_REGEX = Regex("(?<![A-Za-z0-9])(J[A-Z])([0-9OoIlLiSsBZ|!]{10})(?![0-9])")
 
         // Resi dari tulisan "No. Resi: CM02290246871" di label (cadangan, mis. JNE/Shopee)
         private val RESI_LABEL_REGEX = Regex("(?i)resi\\s*[:.]?\\s*([A-Z0-9]{8,24})")
@@ -84,8 +86,11 @@ class MainActivity : AppCompatActivity() {
         // Kode K: huruf K + 0-2 huruf + 5 atau 6 digit, contoh K158724, KE452248, KE45249
         private const val K_DIGITS = 6
         // Boleh ada 0-2 huruf kapital setelah K: K158850, KE452248, dst.
+        // Huruf awalan (KE...) TIDAK boleh huruf yang sering salah baca jadi angka (I, L, O, S, B, G, Z),
+        // supaya "KL58852" dibaca K158852 dan bukan awalan "L".
+        // Karakter yang dikoreksi jadi angka: O/o=0, I/l/L/i/|/!=1, Z=2, S/s=5, B=8 (lihat fixDigits).
         private val K_REGEX =
-            Regex("(?<![A-Za-z])K([A-Z]{0,2})\\s?([0-9OoIlSsB]{5,6})(?![0-9])")
+            Regex("(?<![A-Za-z])K([ACDEFHJKMNPQRTUVWXY]{0,2})\\s?([0-9OoIlLiSsBZ|!]{5,6})(?![0-9])")
 
         // Berapa kali sebuah nilai harus terbaca sebelum dimasukkan ke textbox
         private const val K_VOTES = 2        // kode K (hasil OCR)
@@ -122,7 +127,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var previewView: PreviewView
     private lateinit var scanBox: ScanBoxView
     private lateinit var tvStatus: TextView
-    private lateinit var tvCount: TextView
+    private lateinit var tvKCount: TextView
+    private lateinit var tvVersion: TextView
+    private lateinit var etOrphan: EditText
+    private lateinit var tabResi: TextView
+    private lateinit var tabOrphan: TextView
+    private var currentTab = 0          // 0 = K & Resi, 1 = K tanpa resi
+    private var showDebug = false       // ketuk teks status untuk menampilkan detail pembacaan
     private lateinit var etKode: EditText
     private lateinit var etResi: EditText
     private lateinit var btnTorch: ImageButton
@@ -184,6 +195,8 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Tampilan aplikasi selalu terang, tidak mengikuti tema gelap Android
+        AppCompatDelegate.setDefaultNightMode(AppCompatDelegate.MODE_NIGHT_NO)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
@@ -191,10 +204,30 @@ class MainActivity : AppCompatActivity() {
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         scanBox = findViewById(R.id.scanBox)
         tvStatus = findViewById(R.id.tvStatus)
-        tvCount = findViewById(R.id.tvCount)
+        tvKCount = findViewById(R.id.tvKCount)
+        tvVersion = findViewById(R.id.tvVersion)
         etKode = findViewById(R.id.etKode)
         etResi = findViewById(R.id.etResi)
+        etOrphan = findViewById(R.id.etOrphan)
+        tabResi = findViewById(R.id.tabResi)
+        tabOrphan = findViewById(R.id.tabOrphan)
         btnTorch = findViewById(R.id.btnTorch)
+
+        etOrphan.keyListener = null   // daftar ini hanya untuk dibaca / disalin
+        tvVersion.text = try {
+            "v" + packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (e: Exception) {
+            ""
+        }
+        tabResi.setOnClickListener {
+            currentTab = 0
+            updateCount()
+        }
+        tabOrphan.setOnClickListener {
+            currentTab = 1
+            updateCount()
+        }
+        tvStatus.setOnClickListener { showDebug = !showDebug }
 
         // Pulihkan hasil scan terakhir, lalu simpan otomatis tiap isi textbox berubah
         defaultStatusColor = tvStatus.currentTextColor
@@ -202,7 +235,10 @@ class MainActivity : AppCompatActivity() {
         val saver = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
-            override fun afterTextChanged(s: Editable?) = saveNow()
+            override fun afterTextChanged(s: Editable?) {
+                saveNow()
+                updateCount()
+            }
         }
         etKode.addTextChangedListener(saver)
         etResi.addTextChangedListener(saver)
@@ -219,7 +255,9 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<ImageButton>(R.id.btnCopyK).setOnClickListener { copy("Kode K", etKode) }
-        findViewById<ImageButton>(R.id.btnCopyResi).setOnClickListener { copy("Kode K dan Resi", etResi) }
+        findViewById<ImageButton>(R.id.btnCopyResi).setOnClickListener {
+            if (currentTab == 0) copy("Kode K dan Resi", etResi) else copy("K tanpa resi", etOrphan)
+        }
         findViewById<ImageButton>(R.id.btnClear).setOnClickListener { confirmClear() }
         btnTorch.setOnClickListener { toggleTorch() }
 
@@ -489,7 +527,8 @@ class MainActivity : AppCompatActivity() {
     private fun fixDigits(s: String): String = s.map {
         when (it) {
             'O', 'o' -> '0'
-            'I', 'l' -> '1'
+            'I', 'l', 'L', 'i', '|', '!' -> '1'
+            'Z' -> '2'
             'S', 's' -> '5'
             'B' -> '8'
             else -> it
@@ -591,7 +630,8 @@ class MainActivity : AppCompatActivity() {
         val line1 = if (now - lastCommitAt < 1200) lastCommitMsg else live
         val seen = job.allRaws.joinToString().ifEmpty { "-" }.take(60)
         val line2 = "Barcode terbaca: $seen  ·  ${job.frame.width}x${job.frame.height}"
-        tvStatus.text = line1 + "\n" + line2 + (job.error?.let { "\n⚠ $it" } ?: "")
+        tvStatus.text = line1 + (if (showDebug) "\n" + line2 else "") +
+            (job.error?.let { "\n⚠ $it" } ?: "")
         tvStatus.setTextColor(
             if (now - lastCommitAt < 1200 && lastCommitWarn) Color.RED else defaultStatusColor
         )
@@ -751,10 +791,43 @@ class MainActivity : AppCompatActivity() {
         et.setSelection(et.text.length)
     }
 
+    /** Segarkan jumlah, daftar "K tanpa resi", dan tampilan tab. Aman dipanggil kapan saja. */
     private fun updateCount() {
-        val nr = etResi.text.toString().split('\n').count { it.isNotBlank() }
-        val nk = etKode.text.toString().split(',').count { it.isNotBlank() }
-        tvCount.text = "Resi $nr · K $nk"
+        val resiText = etResi.text.toString()
+        val nr = resiText.split('\n').count { it.isNotBlank() }
+        val ks = etKode.text.toString().split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+        // K yang belum muncul di daftar "K : Resi" = belum punya resi
+        val pairedTokens = resiText.split(Regex("[^A-Za-z0-9]+")).toHashSet()
+        val orphans = ks.filter { it !in pairedTokens }
+        val orphanText = orphans.joinToString("\n")
+        if (etOrphan.text.toString() != orphanText) etOrphan.setText(orphanText)
+
+        tvKCount.text = ks.size.toString()
+        tabResi.text = "K & Resi  $nr"
+        tabOrphan.text = "K tanpa resi  ${orphans.size}"
+
+        val onResi = currentTab == 0
+        etResi.visibility = if (onResi) View.VISIBLE else View.GONE
+        etOrphan.visibility = if (onResi) View.GONE else View.VISIBLE
+        styleChip(tabResi, selected = onResi, alert = false)
+        styleChip(tabOrphan, selected = !onResi, alert = orphans.isNotEmpty())
+    }
+
+    private fun styleChip(chip: TextView, selected: Boolean, alert: Boolean) {
+        when {
+            selected -> {
+                chip.setBackgroundResource(R.drawable.bg_chip_on)
+                chip.setTextColor(Color.WHITE)
+            }
+            alert -> {
+                chip.setBackgroundResource(R.drawable.bg_chip_alert)
+                chip.setTextColor(ContextCompat.getColor(this, R.color.accent_dark))
+            }
+            else -> {
+                chip.setBackgroundResource(R.drawable.bg_chip_off)
+                chip.setTextColor(ContextCompat.getColor(this, R.color.text_sub))
+            }
+        }
     }
 
     private fun copy(label: String, et: EditText) {
