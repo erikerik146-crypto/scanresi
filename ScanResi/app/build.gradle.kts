@@ -12,8 +12,8 @@ android {
         minSdk = 24
         targetSdk = 34
         // Naikkan KEDUANYA tiap rilis. versionName harus sama dengan tag GitHub (tanpa huruf v).
-        versionCode = 9
-        versionName = "1.8"
+        versionCode = 11
+        versionName = "1.9.1"
     }
 
     // Kunci tanda tangan tetap, diisi lewat variabel lingkungan (GitHub Actions secrets).
