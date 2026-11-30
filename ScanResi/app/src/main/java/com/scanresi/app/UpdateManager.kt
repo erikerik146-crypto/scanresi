@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -47,16 +48,15 @@ import kotlin.math.roundToInt
  * 1. Unduhan paralel 4 koneksi (Multi-Chunk HTTP Range) untuk menembus limit kecepatan per koneksi.
  * 2. Auto-retry per chunk dengan resume dari byte terakhir saat koneksi putus/timeout.
  * 3. Mode Minimize (background downloading) agar operator tetap bisa scan resi tanpa terblokir dialog.
- * 4. Dialog progres real-time (jumlah MB, persen, kecepatan MB/s, estimasi waktu, & tombol Batal).
+ * 4. Pemeriksaan kecocokan tanda tangan APK (keystore) sebelum instalasi.
  */
 class UpdateManager(private val activity: AppCompatActivity) {
 
     companion object {
-        // Sesuaikan dengan akun & nama repositori GitHub proyek ScanResi Anda
-        private const val GITHUB_OWNER = "erikson2901"
-        private const val GITHUB_REPO = "ScanResi"
+        // Alamat repositori GitHub publik proyek ScanResi: "owner/repo"
+        const val REPO = "erikerik146-crypto/scanresi"
         private const val LATEST_RELEASE_API =
-            "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+            "https://api.github.com/repos/$REPO/releases/latest"
 
         // Konfigurasi Multi-Chunk Downloader & Auto-Retry
         private const val PARALLEL_CONNECTIONS = 4
@@ -176,7 +176,11 @@ class UpdateManager(private val activity: AppCompatActivity) {
 
                     if (release == null) {
                         if (manual) {
-                            Toast.makeText(activity, "File APK rilis tidak ditemukan di GitHub.", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                activity,
+                                "Belum ada rilis publik di GitHub ($REPO)",
+                                Toast.LENGTH_LONG
+                            ).show()
                         }
                         return@post
                     }
@@ -198,7 +202,7 @@ class UpdateManager(private val activity: AppCompatActivity) {
                         Toast.makeText(
                             activity,
                             "Gagal cek update: ${e.message ?: "Periksa koneksi internet"}",
-                            Toast.LENGTH_SHORT
+                            Toast.LENGTH_LONG
                         ).show()
                     }
                 }
@@ -229,7 +233,11 @@ class UpdateManager(private val activity: AppCompatActivity) {
         }
         try {
             val code = conn.responseCode
-            if (code != HttpURLConnection.HTTP_OK) {
+            if (code == HttpURLConnection.HTTP_NOT_FOUND) {
+                // 404: belum ada rilis published, repo salah, atau repo masih private
+                return null
+            }
+            if (code !in 200..299) {
                 throw IOException("HTTP $code")
             }
             val body = conn.inputStream.bufferedReader().use { it.readText() }
@@ -252,7 +260,9 @@ class UpdateManager(private val activity: AppCompatActivity) {
                     break
                 }
             }
-            if (apkUrl.isEmpty()) return null
+            if (apkUrl.isEmpty()) {
+                throw IOException("Rilis $rawTag belum melampirkan file .apk")
+            }
 
             return ReleaseInfo(version, notes, apkUrl, assetSize)
         } finally {
@@ -319,7 +329,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
 
         Thread {
             val updatesDir = File(activity.cacheDir, "updates").apply { mkdirs() }
-            // Bersihkan sisa unduhan versi lama
             updatesDir.listFiles()?.forEach { old ->
                 if (!old.name.contains(release.version)) old.delete()
             }
@@ -443,7 +452,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
         val rafLock = Any()
         val currentCdnUrl = AtomicReference(initialFinalUrl)
 
-        // Pengukur kecepatan EMA (Exponential Moving Average) per 250 ms
         val speedLock = Any()
         var lastSampleTime = SystemClock.elapsedRealtime()
         var lastSampleBytes = 0L
@@ -507,7 +515,6 @@ class UpdateManager(private val activity: AppCompatActivity) {
                         while (currentOffset <= endByte && !cancelFlag.get()) {
                             attempt++
                             try {
-                                // Jika gagal lebih dari 1x, refresh URL CDN dari GitHub Releases
                                 val targetUrl = if (attempt > 2) {
                                     probeWithRetry(initialUrl).finalUrl.also { currentCdnUrl.set(it) }
                                 } else {
@@ -687,7 +694,7 @@ class UpdateManager(private val activity: AppCompatActivity) {
             if (activity.isFinishing || activity.isDestroyed) return@post
 
             if (!wasMinimized) {
-                installApk(apkFile)
+                checkAndInstall(apkFile)
             } else {
                 promptOrInstallReadyApk(apkFile, version, immediate = false)
             }
@@ -1025,31 +1032,88 @@ class UpdateManager(private val activity: AppCompatActivity) {
         }
     }
 
-    // ---------------------------------------------------------------- Instalasi APK
+    // ---------------------------------------------------------------- Pemeriksaan Keystore & Instalasi APK
 
     private fun promptOrInstallReadyApk(apkFile: File, version: String, immediate: Boolean) {
         if (immediate) {
-            installApk(apkFile)
+            checkAndInstall(apkFile)
             return
         }
         AlertDialog.Builder(activity)
             .setTitle("Update v$version Siap Dipasang")
             .setMessage("Unduhan selesai (${formatMb(apkFile.length())}). Pasang pembaruan sekarang?")
             .setPositiveButton("Pasang Sekarang") { _, _ ->
-                installApk(apkFile)
+                checkAndInstall(apkFile)
             }
             .setNegativeButton("Nanti", null)
             .show()
     }
 
-    private fun installApk(apkFile: File) {
+    @Suppress("DEPRECATION")
+    private fun sameSignature(file: File): Boolean? {
+        return try {
+            val pm = activity.packageManager
+            if (Build.VERSION.SDK_INT >= 28) {
+                val flag = PackageManager.GET_SIGNING_CERTIFICATES
+                val installed = pm.getPackageInfo(activity.packageName, flag).signingInfo ?: return null
+                val archive = pm.getPackageArchiveInfo(file.path, flag)?.signingInfo ?: return null
+                val a = installed.apkContentsSigners.map { it.toCharsString() }.toSet()
+                val b = archive.apkContentsSigners.map { it.toCharsString() }.toSet()
+                a == b
+            } else {
+                val flag = PackageManager.GET_SIGNATURES
+                val a = pm.getPackageInfo(activity.packageName, flag).signatures
+                    ?.map { it.toCharsString() }?.toSet() ?: return null
+                val b = pm.getPackageArchiveInfo(file.path, flag)?.signatures
+                    ?.map { it.toCharsString() }?.toSet() ?: return null
+                a == b
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun checkAndInstall(apkFile: File) {
         if (!apkFile.exists()) {
             Toast.makeText(activity, "File APK tidak ditemukan", Toast.LENGTH_SHORT).show()
             state = State.IDLE
             updateTopBarButton()
             return
         }
+        if (sameSignature(apkFile) == false) {
+            showSignatureMismatch()
+            return
+        }
+        installApk(apkFile)
+    }
 
+    private fun showSignatureMismatch() {
+        if (activity.isFinishing || activity.isDestroyed) return
+        AlertDialog.Builder(activity)
+            .setTitle("Perlu dipasang ulang (sekali saja)")
+            .setMessage(
+                "Aplikasi yang terpasang ditandatangani dengan kunci berbeda, jadi Android tidak " +
+                    "mengizinkan menimpanya.\n\n" +
+                    "1. Salin dulu daftar K dan resi Anda (ikon salin).\n" +
+                    "2. Tekan \"Copot aplikasi\", lalu konfirmasi.\n" +
+                    "3. Buka halaman unduh, unduh ScanResi.apk, dan pasang.\n\n" +
+                    "Setelah itu, update berikutnya bisa langsung menimpa tanpa mencopot."
+            )
+            .setPositiveButton("Buka halaman unduh") { _, _ ->
+                activity.startActivity(
+                    Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/$REPO/releases/latest"))
+                )
+            }
+            .setNeutralButton("Copot aplikasi") { _, _ ->
+                activity.startActivity(
+                    Intent(Intent.ACTION_DELETE, Uri.parse("package:${activity.packageName}"))
+                )
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun installApk(apkFile: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !activity.packageManager.canRequestPackageInstalls()
         ) {
