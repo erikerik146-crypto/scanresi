@@ -32,13 +32,6 @@ Kedua textbox bisa diedit manual.
   bunyi lain, dan HP bergetar dua kali.
 - **Update otomatis:** lewat GitHub Releases. Lihat `SETUP_UPDATE.md`.
 
-## Build APK
-**Android Studio:** File > Open folder ini, tunggu sync, lalu Build > Build APK(s).
-Hasil: `app/build/outputs/apk/debug/app-debug.apk`.
-
-**Tanpa Android Studio:** upload folder ini ke repo GitHub, buka tab Actions > "Build APK" > Run workflow,
-lalu unduh artifact `ScanResi-debug-apk`.
-
 ## Menyesuaikan
 Di `MainActivity.kt` bagian `companion object`:
 - `OUTPUT_FORMAT` = bentuk tiap baris di textbox bawah (default `{K} : {RESI}`)
