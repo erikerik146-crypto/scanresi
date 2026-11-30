@@ -98,13 +98,22 @@ class MainActivity : AppCompatActivity() {
         // Nomor resi dari teks OCR (cadangan bila barcode tidak terbaca).
         private val RESI_OCR_REGEX = Regex("(?<![A-Za-z0-9])(J[A-Z])([0-9OoIlLiSsBZ|!]{10})(?![0-9])")
 
-        // Resi dari tulisan "No. Resi: CM02290246871" di label (cadangan, mis. JNE/Shopee)
-        private val RESI_LABEL_REGEX = Regex("(?i)resi\\s*[:.]?\\s*([A-Z0-9]{8,24})")
+        // Resi dari tulisan "No. Resi: SPXID06672919768B" di label (cadangan, mis. SPX/JNE/Shopee)
+        private val RESI_LABEL_REGEX =
+            Regex("(?i)(?:no\\.?\\s*)?resi\\s*[:.]?\\s*([A-Z0-9\\-]{8,24})")
 
-        // Kode K: huruf K + 0-2 huruf + 5 atau 6 digit, contoh K158724, KE452248, KE45249
+        // Nomor pesanan Shopee/marketplace (contoh: "No.Pesanan: 261130N2R6N2G3") agar diabaikan
+        private val ORDER_LABEL_REGEX =
+            Regex("(?i)(?:no\\.?\\s*pesanan|order\\s*(?:id|no|sn))\\s*[:.]?\\s*([A-Z0-9\\-]{8,24})")
+
+        // Format baku No. Pesanan Shopee: 6 digit tanggal YYMMDD + 8 karakter alfanumerik (mengandung huruf)
+        private val SHOPEE_ORDER_REGEX =
+            Regex("^(?:2[0-9]|3[0-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[A-Z0-9]{8}$")
+
+        // Kode K: wajib K + (opsional 1-2 huruf) + tepat 6 digit angka, contoh K159007, KE452248
         private const val K_DIGITS = 6
         private val K_REGEX =
-            Regex("(?<![A-Za-z])K([ACDEFHJKMNPQRTUVWXY]{0,2})\\s?([0-9OoIlLiSsBZ|!]{5,6})(?![0-9])")
+            Regex("(?<![A-Za-z0-9])K([ACDEFHJKMNPQRTUVWXY]{0,2})\\s?([0-9OoIlLiSsBZ|!]{6})(?![0-9])")
 
         // Berapa kali sebuah nilai harus terbaca sebelum dimasukkan ke textbox
         private const val K_VOTES = 2        // kode K (hasil OCR)
@@ -118,7 +127,7 @@ class MainActivity : AppCompatActivity() {
         private const val OUTPUT_FORMAT = "{K} : {RESI}"
 
         // K dan resi dipasangkan bila keduanya terbaca dalam rentang waktu ini (ms)
-        private const val PAIR_WINDOW_MS = 4000L
+        private const val PAIR_WINDOW_MS = 5000L
 
         // Durasi tampil tombol Urungkan (Undo) sementara setelah hapus via drag-and-drop (ms)
         private const val UNDO_TIMEOUT_MS = 5000L
@@ -155,7 +164,8 @@ class MainActivity : AppCompatActivity() {
     private class OcrResult(
         val ks: List<Pair<String, Rect>>,
         val resi: List<Pair<String, Rect>>,
-        val labelResi: List<String>
+        val labelResi: List<String>,
+        val orderIds: Set<String>
     )
 
     private lateinit var previewView: PreviewView
@@ -979,7 +989,7 @@ class MainActivity : AppCompatActivity() {
         var allRaws: List<String> = zxingRaws
         var codeRaws: List<String> = zxingRaws
         val barcodeBoxes = HashMap<String, Rect>()
-        var ocr = OcrResult(emptyList(), emptyList(), emptyList())
+        var ocr = OcrResult(emptyList(), emptyList(), emptyList(), emptySet())
         var error: String? = null
         private var pending = 2
 
@@ -1131,32 +1141,67 @@ class MainActivity : AppCompatActivity() {
         }
     }.joinToString("")
 
+    private fun isOrderNumber(rawCode: String, detectedOrderIds: Set<String> = emptySet()): Boolean {
+        val code = rawCode.trim().uppercase()
+        if (code.isEmpty()) return false
+        if (code in detectedOrderIds) return true
+        // Format No. Pesanan Shopee: YYMMDD + 8 karakter alfanumerik (wajib ada huruf agar tidak bentrok resi angka murni)
+        if (SHOPEE_ORDER_REGEX.matches(code) && code.any { it.isLetter() }) return true
+        return false
+    }
+
     private fun readText(text: Text): OcrResult {
         val ks = ArrayList<Pair<String, Rect>>()
         val resi = ArrayList<Pair<String, Rect>>()
         val labels = ArrayList<String>()
+        val orders = HashSet<String>()
+
         for (block in text.textBlocks) {
+            // Cek juga teks satu blok utuh (antisipasi "No.Pesanan:" atau "No. Resi:" terpisah baris)
+            for (m in ORDER_LABEL_REGEX.findAll(block.text)) {
+                val v = m.groupValues[1].trim().uppercase()
+                if (v.length >= 8) orders.add(v)
+            }
+            for (m in RESI_LABEL_REGEX.findAll(block.text)) {
+                val v = m.groupValues[1].trim().uppercase()
+                if (v.count { it.isDigit() } >= GENERIC_MIN_DIGITS && !isOrderNumber(v, orders)) {
+                    labels.add(v)
+                }
+            }
+
             for (line in block.lines) {
                 val box = line.boundingBox ?: continue
 
+                for (m in ORDER_LABEL_REGEX.findAll(line.text)) {
+                    val v = m.groupValues[1].trim().uppercase()
+                    if (v.length >= 8) orders.add(v)
+                }
                 for (m in K_REGEX.findAll(line.text)) {
                     val prefix = m.groupValues[1]
                     val raw = m.groupValues[2]
                     if (raw.count { it.isDigit() } < raw.length - 2) continue
-                    ks.add("K" + prefix + fixDigits(raw) to box)
+                    val fixedDigits = fixDigits(raw)
+                    if (fixedDigits.length == K_DIGITS && fixedDigits.all { it.isDigit() }) {
+                        ks.add("K" + prefix + fixedDigits to box)
+                    }
                 }
                 for (m in RESI_LABEL_REGEX.findAll(line.text)) {
-                    val v = m.groupValues[1].uppercase()
-                    if (v.count { it.isDigit() } >= GENERIC_MIN_DIGITS) labels.add(v)
+                    val v = m.groupValues[1].trim().uppercase()
+                    if (v.count { it.isDigit() } >= GENERIC_MIN_DIGITS && !isOrderNumber(v, orders)) {
+                        labels.add(v)
+                    }
                 }
                 for (m in RESI_OCR_REGEX.findAll(line.text)) {
                     val raw = m.groupValues[2]
                     if (raw.count { it.isDigit() } < 7) continue
-                    resi.add(m.groupValues[1] + fixDigits(raw) to box)
+                    val candidate = m.groupValues[1] + fixDigits(raw)
+                    if (!isOrderNumber(candidate, orders)) {
+                        resi.add(candidate to box)
+                    }
                 }
             }
         }
-        return OcrResult(ks, resi, labels.distinct())
+        return OcrResult(ks, resi, labels.filterNot { isOrderNumber(it, orders) }.distinct(), orders)
     }
 
     private fun handleFrame(job: FrameJob) {
@@ -1172,8 +1217,12 @@ class MainActivity : AppCompatActivity() {
             if (n >= K_VOTES) addK(k)
         }
 
-        val jResi = job.allRaws.mapNotNull { RESI_REGEX.find(it.uppercase())?.value }.distinct()
-        val genericAll = if (jResi.isNotEmpty()) emptyList() else job.codeRaws
+        val orderIds = job.ocr.orderIds
+        val validAllRaws = job.allRaws.filterNot { isOrderNumber(it, orderIds) }
+        val validCodeRaws = job.codeRaws.filterNot { isOrderNumber(it, orderIds) }
+
+        val jResi = validAllRaws.mapNotNull { RESI_REGEX.find(it.uppercase())?.value }.distinct()
+        val genericAll = if (jResi.isNotEmpty()) emptyList() else validCodeRaws
             .filter { GENERIC_REGEX.matches(it) && it.count { c -> c.isDigit() } >= GENERIC_MIN_DIGITS }
             .distinct()
         val generic = if (genericAll.size <= 1) genericAll else listOf(
@@ -1200,6 +1249,7 @@ class MainActivity : AppCompatActivity() {
                 .filter { Rect.intersects(it.second, area) }
                 .map { it.first }
                 .plus(job.ocr.labelResi)
+                .filterNot { isOrderNumber(it, orderIds) }
                 .distinct()
             for (r in weak) {
                 val n = (rVotes[r] ?: 0) + 1
@@ -1214,12 +1264,13 @@ class MainActivity : AppCompatActivity() {
             RectF(r.left * s, r.top * s, r.right * s, r.bottom * s)
         }
 
+        val validBarcodeBoxes = job.barcodeBoxes.filterKeys { !isOrderNumber(it, orderIds) }
         val trackedResiCode = shownResi.firstOrNull()
-            ?: job.barcodeBoxes.maxByOrNull { it.value.width() }?.key
+            ?: validBarcodeBoxes.maxByOrNull { it.value.width() }?.key
         val rawBarcodeBox = trackedResiCode?.let { code ->
-            job.barcodeBoxes[code]
-                ?: job.barcodeBoxes.entries.firstOrNull { it.key.contains(code, ignoreCase = true) }?.value
-        } ?: job.barcodeBoxes.values.maxByOrNull { it.width() }
+            validBarcodeBoxes[code]
+                ?: validBarcodeBoxes.entries.firstOrNull { it.key.contains(code, ignoreCase = true) }?.value
+        } ?: validBarcodeBoxes.values.maxByOrNull { it.width() }
 
         val resiScreenRect = rawBarcodeBox?.let { bb ->
             val ox = job.frame.cropOffsetVis.x
