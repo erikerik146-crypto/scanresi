@@ -110,10 +110,13 @@ class MainActivity : AppCompatActivity() {
         private val SHOPEE_ORDER_REGEX =
             Regex("^(?:2[0-9]|3[0-9])(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[A-Z0-9]{8}$")
 
-        // Kode K: wajib K + (opsional 1-2 huruf) + tepat 6 digit angka, contoh K159007, KE452248
-        private const val K_DIGITS = 6
-        private val K_REGEX =
-            Regex("(?<![A-Za-z0-9])K([ACDEFHJKMNPQRTUVWXY]{0,2})\\s?([0-9OoIlLiSsBZ|!]{6})(?![0-9])")
+        // Kode K:
+        // - Tanpa huruf tambahan (K159007): wajib tepat 6 digit angka (mencegah K+5 digit terpotong seperti K15941)
+        // - Dengan 1-2 huruf tambahan (KE45263, KE452248): boleh 5 atau 6 digit angka
+        private const val K_DIGITS_NO_PREFIX = 6
+        private val K_REGEX = Regex(
+            "(?<![A-Za-z0-9])K(?:([ACDEFHJKMNPQRTUVWXY]{1,2})\\s?([0-9OoIlLiSsBZ|!]{5,6})|([0-9OoIlLiSsBZ|!]{6}))(?![0-9])"
+        )
 
         // Berapa kali sebuah nilai harus terbaca sebelum dimasukkan ke textbox
         private const val K_VOTES = 2        // kode K (hasil OCR)
@@ -1178,10 +1181,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 for (m in K_REGEX.findAll(line.text)) {
                     val prefix = m.groupValues[1]
-                    val raw = m.groupValues[2]
+                    val raw = if (prefix.isNotEmpty()) m.groupValues[2] else m.groupValues[3]
                     if (raw.count { it.isDigit() } < raw.length - 2) continue
                     val fixedDigits = fixDigits(raw)
-                    if (fixedDigits.length == K_DIGITS && fixedDigits.all { it.isDigit() }) {
+                    val expectedMinLen = if (prefix.isNotEmpty()) 5 else K_DIGITS_NO_PREFIX
+                    if (fixedDigits.length in expectedMinLen..6 && fixedDigits.all { it.isDigit() }) {
                         ks.add("K" + prefix + fixedDigits to box)
                     }
                 }
