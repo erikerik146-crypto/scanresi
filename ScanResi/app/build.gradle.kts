@@ -12,8 +12,8 @@ android {
         minSdk = 24
         targetSdk = 34
         // Naikkan KEDUANYA tiap rilis. versionName harus sama dengan tag GitHub (tanpa huruf v).
-        versionCode = 19
-        versionName = "2.3.0"
+        versionCode = 20
+        versionName = "2.3.1"
 
         // Fokus ke arsitektur 64-bit (arm64-v8a) yang dipakai semua HP Android modern.
         // Memangkas ukuran library native ML Kit hampir setengahnya dibanding menggabungkan 32-bit.
@@ -104,5 +104,5 @@ dependencies {
     implementation("com.google.zxing:core:3.5.3")
 
     // Baseline Profile untuk mempercepat cold start & inisialisasi ML Kit/kamera
-    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
 }
