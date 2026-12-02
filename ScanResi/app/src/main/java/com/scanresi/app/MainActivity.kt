@@ -79,6 +79,7 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.multi.GenericMultipleBarcodeReader
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -134,6 +135,14 @@ class MainActivity : AppCompatActivity() {
 
         // Durasi tampil tombol Urungkan (Undo) sementara setelah hapus via drag-and-drop (ms)
         private const val UNDO_TIMEOUT_MS = 5000L
+
+        // Optimasi performa kamera, fokus otomatis, hemat daya idle, & debounce penyimpanan
+        private const val ZXING_FALLBACK_MISS_THRESHOLD = 2
+        private const val AUTO_FOCUS_INTERVAL_MS = 2500L
+        private const val MANUAL_FOCUS_HOLD_MS = 4000L
+        private const val IDLE_THRESHOLD_MS = 4000L
+        private const val IDLE_FRAME_INTERVAL_MS = 220L
+        private const val SAVE_DEBOUNCE_MS = 300L
     }
 
     private enum class DragType {
@@ -155,13 +164,14 @@ class MainActivity : AppCompatActivity() {
     )
 
     private class Frame(
-        val vis: Bitmap,
         val crop: Bitmap,
+        val ocrCrop: Bitmap,
         val boxVis: Rect,
         val width: Int,
         val height: Int,
         val scaleToScreen: Float,
-        val cropOffsetVis: Point
+        val cropOffsetVis: Point,
+        val ocrOffsetVis: Point
     )
 
     private class OcrResult(
@@ -221,7 +231,13 @@ class MainActivity : AppCompatActivity() {
     private val barcodeScanner by lazy {
         BarcodeScanning.getClient(
             BarcodeScannerOptions.Builder()
-                .setBarcodeFormats(Barcode.FORMAT_ALL_FORMATS)
+                .setBarcodeFormats(
+                    Barcode.FORMAT_CODE_128,
+                    Barcode.FORMAT_CODE_39,
+                    Barcode.FORMAT_CODE_93,
+                    Barcode.FORMAT_ITF,
+                    Barcode.FORMAT_QR_CODE
+                )
                 .build()
         )
     }
@@ -236,7 +252,23 @@ class MainActivity : AppCompatActivity() {
     )
 
     @Volatile
+    private var mlKitBarcodeMissStreak = 0
+    private var zxingPixelBuffer = IntArray(0)
+
+    @Volatile
     private var busy = false
+
+    @Volatile
+    private var lastActivityAt = 0L
+
+    @Volatile
+    private var lastAnalyzedAt = 0L
+
+    private var lastAutoFocusAt = 0L
+    private var lastManualFocusAt = 0L
+
+    private val saveHandler = Handler(Looper.getMainLooper())
+    private val saveRunnable = Runnable { saveNow() }
 
     private val kVotes = HashMap<String, Int>()
     private val rVotes = HashMap<String, Int>()
@@ -327,12 +359,16 @@ class MainActivity : AppCompatActivity() {
 
         defaultStatusColor = tvStatus.currentTextColor
         restoreSaved()
+        val nowInit = SystemClock.elapsedRealtime()
+        lastActivityAt = nowInit
+        lastAutoFocusAt = nowInit
+
         val saver = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (isSyncingUi) return
-                saveNow()
+                scheduleSave()
                 updateCount()
             }
         }
@@ -370,11 +406,18 @@ class MainActivity : AppCompatActivity() {
 
         previewView.setOnTouchListener { v, e ->
             if (e.action == MotionEvent.ACTION_UP) {
+                val nowTap = SystemClock.elapsedRealtime()
+                lastManualFocusAt = nowTap
+                lastActivityAt = nowTap
                 camera?.let {
                     val point = previewView.meteringPointFactory.createPoint(e.x, e.y)
-                    it.cameraControl.startFocusAndMetering(
-                        FocusMeteringAction.Builder(point).build()
+                    val action = FocusMeteringAction.Builder(
+                        point,
+                        FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
                     )
+                        .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                        .build()
+                    it.cameraControl.startFocusAndMetering(action)
                 }
                 v.performClick()
             }
@@ -991,6 +1034,7 @@ class MainActivity : AppCompatActivity() {
     ) {
         var allRaws: List<String> = zxingRaws
         var codeRaws: List<String> = zxingRaws
+        var mlKitFoundBarcode = false
         val barcodeBoxes = HashMap<String, Rect>()
         var ocr = OcrResult(emptyList(), emptyList(), emptyList(), emptySet())
         var error: String? = null
@@ -1014,6 +1058,11 @@ class MainActivity : AppCompatActivity() {
                 proxy.close()
                 return
             }
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastActivityAt > IDLE_THRESHOLD_MS && now - lastAnalyzedAt < IDLE_FRAME_INTERVAL_MS) {
+                proxy.close()
+                return
+            }
             val vw = previewView.width
             val vh = previewView.height
             val box = scanBox.box
@@ -1021,6 +1070,7 @@ class MainActivity : AppCompatActivity() {
                 proxy.close()
                 return
             }
+            lastAnalyzedAt = now
             busy = true
 
             val frame: Frame? = try {
@@ -1038,7 +1088,12 @@ class MainActivity : AppCompatActivity() {
 
             try {
                 val widths = HashMap<String, Int>()
-                val job = FrameJob(frame, decodeZxing(frame.crop, widths), widths)
+                val zxingFallbackRaws = if (mlKitBarcodeMissStreak >= ZXING_FALLBACK_MISS_THRESHOLD) {
+                    decodeZxing(frame.crop, widths)
+                } else {
+                    emptyList()
+                }
+                val job = FrameJob(frame, zxingFallbackRaws, widths)
 
                 barcodeScanner.process(InputImage.fromBitmap(frame.crop, 0))
                     .addOnSuccessListener { barcodes ->
@@ -1047,6 +1102,9 @@ class MainActivity : AppCompatActivity() {
                         val nonQr = barcodes.filter { it.format != Barcode.FORMAT_QR_CODE }
                             .mapNotNull { it.rawValue?.trim() }
                             .filter { it.isNotEmpty() }
+                        if (all.isNotEmpty()) {
+                            job.mlKitFoundBarcode = true
+                        }
                         for (b in barcodes) {
                             val v = b.rawValue?.trim() ?: continue
                             val bb = b.boundingBox ?: continue
@@ -1062,8 +1120,8 @@ class MainActivity : AppCompatActivity() {
                     .addOnFailureListener { job.error = "barcode: ${it.message}" }
                     .addOnCompleteListener { job.step() }
 
-                textRecognizer.process(InputImage.fromBitmap(frame.vis, 0))
-                    .addOnSuccessListener { job.ocr = readText(it) }
+                textRecognizer.process(InputImage.fromBitmap(frame.ocrCrop, 0))
+                    .addOnSuccessListener { job.ocr = readText(it, frame.ocrOffsetVis) }
                     .addOnFailureListener { job.error = "OCR: ${it.message}" }
                     .addOnCompleteListener { job.step() }
             } catch (e: Exception) {
@@ -1080,7 +1138,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             val m = Matrix()
             m.postRotate(rotation.toFloat())
-            Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+            val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+            if (rotated !== raw) raw.recycle()
+            rotated
         }
         val iw = upright.width
         val ih = upright.height
@@ -1091,6 +1151,7 @@ class MainActivity : AppCompatActivity() {
         val visL = (iw - visW) / 2
         val visT = (ih - visH) / 2
         val vis = Bitmap.createBitmap(upright, visL, visT, visW, visH)
+        if (vis !== upright) upright.recycle()
 
         val padX = box.width() * (CROP_INFLATE - 1f) / 2f
         val padY = box.height() * (CROP_INFLATE - 1f) / 2f
@@ -1106,16 +1167,33 @@ class MainActivity : AppCompatActivity() {
             (box.right / s).toInt().coerceIn(0, visW),
             (box.bottom / s).toInt().coerceIn(0, visH)
         )
-        return Frame(vis, crop, boxVis, iw, ih, s, Point(l, t))
+
+        // Pangkas zona OCR di sekitar kotak bidik (tetap resolusi penuh 1080p, margin luas untuk Kode K & No. Resi)
+        val ocrPadX = (boxVis.width() * 0.35f).toInt()
+        val ocrPadTop = (boxVis.height() * 1.15f).toInt()
+        val ocrPadBottom = (boxVis.height() * 1.35f).toInt()
+        val ol = (boxVis.left - ocrPadX).coerceIn(0, visW - 1)
+        val ot = (boxVis.top - ocrPadTop).coerceIn(0, visH - 1)
+        val orr = (boxVis.right + ocrPadX).coerceIn(ol + 1, visW)
+        val ob = (boxVis.bottom + ocrPadBottom).coerceIn(ot + 1, visH)
+        val ocrCrop = Bitmap.createBitmap(vis, ol, ot, orr - ol, ob - ot)
+
+        if (vis !== crop && vis !== ocrCrop) {
+            vis.recycle()
+        }
+        return Frame(crop, ocrCrop, boxVis, iw, ih, s, Point(l, t), Point(ol, ot))
     }
 
     private fun decodeZxing(bmp: Bitmap, widths: MutableMap<String, Int>): List<String> {
         return try {
             val w = bmp.width
             val h = bmp.height
-            val pixels = IntArray(w * h)
-            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-            val source = RGBLuminanceSource(w, h, pixels)
+            val needed = w * h
+            if (zxingPixelBuffer.size < needed) {
+                zxingPixelBuffer = IntArray(needed)
+            }
+            bmp.getPixels(zxingPixelBuffer, 0, w, 0, 0, w, h)
+            val source = RGBLuminanceSource(w, h, zxingPixelBuffer)
             zxing.decodeMultiple(BinaryBitmap(HybridBinarizer(source)), zxingHints)
                 .mapNotNull { res ->
                     val v = res.text?.trim()
@@ -1153,7 +1231,7 @@ class MainActivity : AppCompatActivity() {
         return false
     }
 
-    private fun readText(text: Text): OcrResult {
+    private fun readText(text: Text, offset: Point): OcrResult {
         val ks = ArrayList<Pair<String, Rect>>()
         val resi = ArrayList<Pair<String, Rect>>()
         val labels = ArrayList<String>()
@@ -1173,7 +1251,8 @@ class MainActivity : AppCompatActivity() {
             }
 
             for (line in block.lines) {
-                val box = line.boundingBox ?: continue
+                val rawBox = line.boundingBox ?: continue
+                val box = Rect(rawBox).apply { offset(offset.x, offset.y) }
 
                 for (m in ORDER_LABEL_REGEX.findAll(line.text)) {
                     val v = m.groupValues[1].trim().uppercase()
@@ -1212,6 +1291,25 @@ class MainActivity : AppCompatActivity() {
         val now = SystemClock.elapsedRealtime()
         val box = job.frame.boxVis
         val s = job.frame.scaleToScreen
+
+        if (job.mlKitFoundBarcode) {
+            mlKitBarcodeMissStreak = 0
+        } else {
+            mlKitBarcodeMissStreak = (mlKitBarcodeMissStreak + 1).coerceAtMost(10)
+        }
+
+        val hasSignal = job.allRaws.isNotEmpty() ||
+            job.ocr.ks.isNotEmpty() ||
+            job.ocr.resi.isNotEmpty() ||
+            job.ocr.labelResi.isNotEmpty()
+        if (hasSignal) {
+            lastActivityAt = now
+        } else if (now - lastAutoFocusAt >= AUTO_FOCUS_INTERVAL_MS &&
+            now - lastManualFocusAt >= MANUAL_FOCUS_HOLD_MS
+        ) {
+            lastAutoFocusAt = now
+            focusOnScanBoxCenter()
+        }
 
         val bestKPair = job.ocr.ks.minByOrNull { distance(it.second, box) }
         val k = bestKPair?.first
@@ -1350,7 +1448,30 @@ class MainActivity : AppCompatActivity() {
         lastCommitMatched = matched
     }
 
+    private fun focusOnScanBoxCenter() {
+        val cam = camera ?: return
+        val box = scanBox.box
+        if (box.width() <= 0f || box.height() <= 0f) return
+        try {
+            val point = previewView.meteringPointFactory.createPoint(box.centerX(), box.centerY())
+            val action = FocusMeteringAction.Builder(
+                point,
+                FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+            )
+                .setAutoCancelDuration(3, TimeUnit.SECONDS)
+                .build()
+            cam.cameraControl.startFocusAndMetering(action)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleSave() {
+        saveHandler.removeCallbacks(saveRunnable)
+        saveHandler.postDelayed(saveRunnable, SAVE_DEBOUNCE_MS)
+    }
+
     private fun saveNow() {
+        saveHandler.removeCallbacks(saveRunnable)
         prefs.edit()
             .putString("k", etKode.text.toString())
             .putString("resi", etResi.text.toString())
@@ -1576,6 +1697,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         updater.onDestroy()
+        saveHandler.removeCallbacks(saveRunnable)
         undoHandler.removeCallbacks(hideUndoRunnable)
         undoProgressAnimator?.cancel()
         cameraExecutor.shutdown()
